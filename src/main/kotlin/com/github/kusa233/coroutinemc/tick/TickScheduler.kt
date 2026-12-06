@@ -22,8 +22,8 @@ import java.io.File
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
-import java.util.concurrent.locks.LockSupport
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import java.util.function.Consumer
 import java.util.function.Supplier
@@ -97,6 +97,16 @@ object TickScheduler {
     @JvmStatic
     val inGroupedTick: Boolean
         get() = inGroupedTickFlag.get()
+
+    /**
+     * Monotonic stamp, incremented once per grouped phase. Per-entity phase
+     * caches (see LivingEntityMixin) use it to memoize expensive per-candidate
+     * predicates like LivingEntity.isPushable for the duration of one phase.
+     */
+    private val tickPhaseStamp = AtomicLong(1L)
+
+    @JvmStatic
+    fun currentTickPhaseStamp(): Long = tickPhaseStamp.get()
 
     /** Java-friendly alias of [inGroupedTick]. */
     @JvmStatic
@@ -425,6 +435,7 @@ object TickScheduler {
         val done = AtomicInteger(0)
         val total = groups.size
         val sources = chunkSources()
+        tickPhaseStamp.incrementAndGet()
         inGroupedTickFlag.set(true)
         try {
             groups.forEach { group ->
@@ -450,7 +461,7 @@ object TickScheduler {
             if (sources.isEmpty()) {
                 // No server-tick context (defensive): plain wait.
                 while (done.get() < total) {
-                    LockSupport.parkNanos(50_000L)
+                    Thread.yield()
                 }
             } else {
                 while (done.get() < total) {
@@ -461,8 +472,9 @@ object TickScheduler {
                         progressed = source.pollTask() || progressed
                     }
                     if (!progressed && done.get() < total) {
-                        // Queues idle: sleep briefly; a new task unparks us.
-                        LockSupport.parkNanos(100_000L)
+                        // Queues idle: yield the core to the tick workers
+                        // (a new task unparks us via schedule's unpark).
+                        Thread.yield()
                     }
                 }
             }

@@ -8,6 +8,7 @@
     "EntitySectionStorageMixin",
     "EntityTickListMixin",
     "LevelMixin",
+    "LivingEntityMixin",
     "PersistentEntitySectionManagerAccessor",
     "PersistentEntitySectionManagerCallbackMixin",
     "PersistentEntitySectionManagerMixin",
