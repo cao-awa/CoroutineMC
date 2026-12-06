@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "id": "coroutinemc",
+  "version": "${version}",
+  "name": "CoroutineMC",
+  "description": "A Minecraft optimization mod using coroutine",
+  "authors": [],
+  "contact": {},
+  "license": "GPL-3.0",
+  "icon": "assets/coroutinemc/icon.png",
+  "environment": "*",
+  "entrypoints": {
+    "client": [
+      "com.github.kusa233.coroutinemc.client.CoroutinemcClient"
+    ],
+    "main": [
+      "com.github.kusa233.coroutinemc.CoroutineMC"
+    ]
+  },
+  "mixins": [
+    "coroutinemc.mixins.json",
+    {
+      "config": "coroutinemc.client.mixins.json",
+      "environment": "client"
+    }
+  ],
+  "depends": {
+    "fabricloader": ">=${loader_version}",
+    "fabric-language-kotlin": ">=${kotlin_loader_version}",
+    "fabric-api": "*",
+    "minecraft": "${minecraft_version}"
+  }
+}
