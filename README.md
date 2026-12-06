@@ -11,7 +11,7 @@ CMC also make caches and others.
 ## Compatible
 
 CMC is compatible to [Lithium](https://github.com/caffeinemc/lithium-fabric)
-and [C2ME](https://github.com/RelativityMC/C2ME-fabric), recomment use the newest version for CMC and other mods.
+and [C2ME](https://github.com/RelativityMC/C2ME-fabric), recommend use the newest version for CMC and other mods.
 
 ## Performance
 
