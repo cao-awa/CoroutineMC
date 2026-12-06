@@ -4,7 +4,7 @@ CoroutineMC (CMC) primary is a Minecraft optimization mod, using Kotlin coroutin
 
 Primarily, CMC collect and grouped chunks, entities and block entities, then tick it by scheduler using Kotlin coroutine, make ticks parallel. some ideas are drawn from Folia and Leave.
 
-CMC also make caches, neighbor optimizations, and others.
+CMC also make caches and others.
 
 ## Compatible
 
