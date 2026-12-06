@@ -19,10 +19,10 @@ and [C2ME](https://github.com/RelativityMC/C2ME-fabric), recomment use the newes
 
 Entities cramming in a 3x3 space, running on Intel Ultra 5 125H CPU.
 
-| Type/Count | 450                         | 780                             |
-|------------|-----------------------------|---------------------------------|
-| Villagers  | Vanilla 9.2ms <br/> CMC 7ms | N/A                             |
-| Pig        | N/A                         | Vanilla 23.5ms <br/> CMC 16.1ms |
+| Type/Count | 450                         | 780                            |
+|------------|-----------------------------|--------------------------------|
+| Villagers  | Vanilla 9.2ms <br/> CMC 7ms | Vanilla 42.1ms <br/> CMC 8.4ms |
+| Pig        | N/A                         | Vanilla 23.5ms <br/> CMC 7.6ms |
 
 ## Command
 
