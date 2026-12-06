@@ -1,0 +1,7 @@
+{
+  "enabled": true,
+  "coroutine_type": "default",
+  "group_count": 0,
+  "async_entities": true,
+  "async_block_entities": true
+}

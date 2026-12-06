@@ -1,0 +1,480 @@
+package com.github.kusa233.coroutinemc.tick
+
+import com.github.kusa233.coroutinemc.config.CoroutineConfig
+import com.github.kusa233.coroutinemc.config.CoroutineType
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineName
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet
+import net.minecraft.server.level.ServerChunkCache
+import net.minecraft.server.level.ServerLevel
+import net.minecraft.util.RandomSource
+import net.minecraft.world.level.ChunkPos
+import net.minecraft.world.level.chunk.LevelChunk
+import org.apache.logging.log4j.LogManager
+import java.io.File
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.LockSupport
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import java.util.function.Consumer
+import java.util.function.Supplier
+import java.util.function.ToLongFunction
+
+/**
+ * Core scheduler of CoroutineMC.
+ *
+ * Every vanilla tick phase that we parallelize (entity ticks, block entity
+ * ticks, chunk ticks) funnels through [runGrouped]:
+ *
+ *  1. Items are grouped by their chunk key; chunk keys are assigned to
+ *     *groups* greedily so every group receives an equal share of items
+ *     (count-balanced). Items sharing a chunk — where most direct gameplay
+ *     interactions (pushes, pathing, breeding) happen — always land in the
+ *     same group and keep their original vanilla order.
+ *  2. Each group becomes one coroutine. All groups are launched together on
+ *     the dispatcher selected by [CoroutineConfig.type]; inside a group items
+ *     are ticked strictly sequentially, in original vanilla order.
+ *  3. The calling (server) thread waits until every group has finished, so
+ *     each vanilla tick phase remains an atomic barrier — the rest of the
+ *     vanilla tick loop cannot observe a half-ticked world.
+ *  4. The first exception thrown by any item is recorded and re-thrown after
+ *     all groups complete, mirroring vanilla's "a crashing tick crashes the
+ *     server" behaviour instead of swallowing it.
+ *
+ * The wait in (3) is NOT a plain park: vanilla's chunk system only executes
+ * on the server thread, and any world access from a worker
+ * (`ServerChunkCache.getChunk`) hops a task back to the per-level
+ * `mainThreadProcessor` executor and joins it. A merely-parked server thread
+ * never serves those hops and the server deadlocks — chunks stop loading,
+ * blocks stop updating. The barrier therefore repeatedly calls
+ * `BlockableEventLoop.managedBlock` on every level's chunk executor — the
+ * very mechanism vanilla itself uses whenever it must block the main thread
+ * mid-tick — keeping the chunk system alive while the groups run.
+ */
+object TickScheduler {
+
+    private val LOGGER = LogManager.getLogger("CoroutineMC")
+
+    /**
+     * Guards vanilla collections that are mutated from tick worker threads
+     * while the server thread is in the barrier (e.g. [net.minecraft.world.level.entity.EntityTickList]
+     * and Level's block entity ticker lists). Never held while ticking.
+     */
+    @JvmField
+    val LOCK = Any()
+
+    /**
+     * Read/write lock around the level's entity spatial index. Only the write
+     * side needs it while tick groups run (entity moves across section
+     * boundaries, removals, spawns); reads are served lock-free from the
+     * per-phase [EntityIndexSnapshot].
+     */
+    private val entityIndexLock = ReentrantReadWriteLock()
+
+    @JvmStatic
+    fun <R> withEntityIndexWrite(action: Supplier<R>): R {
+        val lock = entityIndexLock.writeLock()
+        lock.lock()
+        try {
+            return action.get()
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    private val inGroupedTickFlag = AtomicBoolean(false)
+
+    /** True while [runGrouped] executes tick work on worker threads. */
+    @JvmStatic
+    val inGroupedTick: Boolean
+        get() = inGroupedTickFlag.get()
+
+    /** Java-friendly alias of [inGroupedTick]. */
+    @JvmStatic
+    fun isInGroupedTick(): Boolean = inGroupedTickFlag.get()
+
+    /** True on the server thread inside ServerLevel.tick (see ServerLevelMixin). */
+    @JvmStatic
+    fun isServerTickThread(): Boolean = currentServerLevel.get() != null
+
+    /**
+     * Entity-index mutations deferred by the server thread while tick groups
+     * run: the barrier pump must never block on the entity-index write lock,
+     * because a worker holding the lock may itself be waiting for the pump.
+     * Queued mutations are drained on the server thread after the groups join.
+     */
+    private val deferredEntityIndexMutations = ConcurrentLinkedQueue<Runnable>()
+
+    @JvmStatic
+    fun deferEntityIndexMutation(mutation: Runnable) {
+        deferredEntityIndexMutations.add(mutation)
+    }
+
+    private fun drainDeferredEntityIndexMutations() {
+        while (true) {
+            val mutation = deferredEntityIndexMutations.poll() ?: break
+            try {
+                mutation.run()
+            } catch (t: Throwable) {
+                LOGGER.warn("Deferred entity-index mutation failed: {}", t.toString())
+            }
+        }
+    }
+
+    /** The ServerLevel currently ticking on this thread (see ServerLevelMixin). */
+    private val currentServerLevel = ThreadLocal<ServerLevel?>()
+
+    /** Seed of the level currently ticking; seeds the per-worker random streams. */
+    private var currentLevelSeed = 0L
+
+    /**
+     * Ticks since the current level started ticking. The first ticks of a
+     * world stream chunks in from disk — generation writes chunk sections
+     * while workers would read them, so parallel phases only engage after a
+     * settle window (login flows vanilla-serial meanwhile).
+     */
+    private var lastLevel: ServerLevel? = null
+    private var levelTickCount = 0
+
+    /**
+     * Chunk snapshot for worker threads (see ServerChunkCacheMixin): chunks in
+     * the ticking region captured on the server thread at phase start, so
+     * worker world reads hit a local map instead of hopping to the main thread.
+     */
+    @Volatile
+    private var workerChunks: Long2ObjectOpenHashMap<LevelChunk>? = null
+
+    /**
+     * Immutable copy of the level's entity spatial index (see
+     * EntitySectionStorageMixin), captured per phase and served lock-free to
+     * every reader while tick groups run.
+     */
+    @Volatile
+    private var entityIndexSnapshot: EntityIndexSnapshot? = null
+
+    /** Per-worker-thread RandomSource handed out instead of the level's guarded one. */
+    private class WorkerRandomState(val seed: Long, val random: RandomSource)
+
+    private val workerRandomState = ThreadLocal<WorkerRandomState?>()
+
+    private lateinit var currentConfig: CoroutineConfig
+    private lateinit var configFile: File
+
+    /** The live, mutable configuration (also used by the /coroutinemc command). */
+    @JvmStatic
+    val config: CoroutineConfig
+        get() = currentConfig
+
+    @JvmStatic
+    fun init(config: CoroutineConfig, file: File) {
+        this.currentConfig = config
+        this.configFile = file
+    }
+
+    @JvmStatic
+    fun beginServerLevelTick(level: ServerLevel) {
+        if (level !== lastLevel) {
+            lastLevel = level
+            levelTickCount = 0
+        }
+        levelTickCount++
+        currentServerLevel.set(level)
+        currentLevelSeed = level.seed
+    }
+
+    @JvmStatic
+    fun endServerLevelTick() {
+        currentServerLevel.set(null)
+    }
+
+    /**
+     * True only while a ServerLevel ticks on this thread. EntityTickList is
+     * shared with ClientLevel, whose ticking must stay on the render thread.
+     */
+    @JvmStatic
+    val isInsideServerLevelTick: Boolean
+        get() = currentServerLevel.get() != null
+
+    /**
+     * RandomSource for worker threads (null on the server thread, client, or
+     * outside a grouped tick). The level's own RandomSource is guarded by
+     * ThreadingDetector — weather and spawning touch it on the server thread
+     * every tick, so a worker rolling it races the guard and crashes. Workers
+     * get a private stream seeded from the level seed instead: same roll
+     * distributions, no shared state.
+     */
+    @JvmStatic
+    fun getWorkerRandom(): RandomSource? {
+        if (!inGroupedTickFlag.get()) return null
+        if (currentServerLevel.get() != null) return null
+        val seed = currentLevelSeed xor Thread.currentThread().id xor -0x61C8864680B583EBL
+        var state = workerRandomState.get()
+        if (state == null || state.seed != seed) {
+            state = WorkerRandomState(seed, RandomSource.create(seed))
+            workerRandomState.set(state)
+        }
+        return state.random
+    }
+
+    /**
+     * Chunk snapshot lookup for worker threads (null on the server thread,
+     * client, or outside a grouped tick). Hits are returned directly instead
+     * of hopping a task to the main thread; misses fall through to vanilla.
+     */
+    @JvmStatic
+    fun getWorkerChunk(packed: Long): LevelChunk? {
+        if (!inGroupedTickFlag.get()) return null
+        if (currentServerLevel.get() != null) return null
+        return workerChunks?.get(packed)
+    }
+
+    /**
+     * True when called from a tick worker (not the server thread, the client,
+     * or outside a grouped tick). Used by ServerChunkCacheMixin to answer
+     * non-required lookups of out-of-snapshot chunks with vanilla's
+     * "not loaded" result instead of hopping to the main thread.
+     */
+    @JvmStatic
+    fun isWorkerTickThread(): Boolean =
+        inGroupedTickFlag.get() && currentServerLevel.get() == null
+
+    /**
+     * Per-phase entity index snapshot (null outside a grouped tick); served
+     * lock-free by EntitySectionStorageMixin to every reader while groups run.
+     */
+    @JvmStatic
+    fun getEntityIndexSnapshot(): EntityIndexSnapshot? {
+        if (!inGroupedTickFlag.get()) return null
+        return entityIndexSnapshot
+    }
+
+    /**
+     * Settle window after a level starts ticking: during login the chunk
+     * system streams chunks in (generation writes sections), which must not
+     * race worker snapshot reads.
+     */
+    private const val LEVEL_SETTLE_TICKS = 200
+
+    /** Entities tick through coroutine groups (false = untouched vanilla loop). */
+    @JvmStatic
+    val asyncEntities: Boolean
+        get() = currentConfig.enabled && currentConfig.asyncEntities &&
+            currentConfig.type != CoroutineType.MAIN && levelTickCount >= LEVEL_SETTLE_TICKS
+
+    /** Block entities tick through coroutine groups (false = untouched vanilla loop). */
+    @JvmStatic
+    val asyncBlockEntities: Boolean
+        get() = currentConfig.enabled && currentConfig.asyncBlockEntities &&
+            currentConfig.type != CoroutineType.MAIN && levelTickCount >= LEVEL_SETTLE_TICKS
+
+    /** Configured group count; 0 means auto (= all CPU cores, at least 2). */
+    @JvmStatic
+    val groupCount: Int
+        get() = if (currentConfig.groupCount > 0) currentConfig.groupCount
+        else maxOf(2, Runtime.getRuntime().availableProcessors())
+
+    private val dispatcher: CoroutineDispatcher
+        get() = when (currentConfig.type) {
+            CoroutineType.IO -> Dispatchers.IO
+            CoroutineType.UNCONFINED -> Dispatchers.Unconfined
+            else -> Dispatchers.Default
+        }
+
+    /** Master switch; false routes every tick phase through the vanilla loop. */
+    @JvmStatic
+    fun setEnabled(value: Boolean) = updateConfig { it.enabled = value }
+
+    @JvmStatic
+    fun setEntitiesAsync(value: Boolean) = updateConfig { it.asyncEntities = value }
+
+    @JvmStatic
+    fun setBlockEntitiesAsync(value: Boolean) = updateConfig { it.asyncBlockEntities = value }
+
+    private fun updateConfig(mutate: (CoroutineConfig) -> Unit) {
+        mutate(currentConfig)
+        try {
+            currentConfig.save(configFile)
+        } catch (t: Throwable) {
+            LOGGER.warn("Failed to save CoroutineMC config to {}: {}", configFile, t.toString())
+        }
+    }
+
+    /** Chunk sources of all levels; their executors are served by the tick barrier. */
+    private fun chunkSources(): List<ServerChunkCache> {
+        val level = currentServerLevel.get() ?: return emptyList()
+        return level.server.allLevels.map { it.chunkSource }
+    }
+
+    /**
+     * Partitions [items] into count-balanced coroutine groups and ticks them
+     * concurrently. Items sharing a [keyOf] value (their chunk) always land
+     * in the same group and keep their original vanilla order; chunk keys are
+     * dealt to the currently lightest group so every group ends up with an
+     * equal share of items.
+     *
+     * Blocks the calling (server) thread until all groups finished (tick
+     * barrier), keeping the vanilla chunk executors served in the meantime.
+     */
+    @JvmStatic
+    fun <T> runGrouped(items: List<T>, keyOf: ToLongFunction<T>, tick: Consumer<T>) {
+        if (items.isEmpty()) return
+        val count = groupCount
+        // Group the items by their chunk key, preserving vanilla order
+        // within each chunk.
+        val byKey = Long2ObjectOpenHashMap<ArrayList<T>>()
+        val keys = ArrayList<Long>()
+        for (item in items) {
+            val key = keyOf.applyAsLong(item)
+            val list = byKey.get(key)
+            if (list == null) {
+                val fresh = ArrayList<T>()
+                byKey.put(key, fresh)
+                keys.add(key)
+                fresh.add(item)
+            } else {
+                list.add(item)
+            }
+        }
+        // Greedy balanced deal: every group gets at most ceil(total/count)
+        // items, always taken from the currently lightest group. Small chunks
+        // land in a single group whole (neighbours keep ticking in sequence);
+        // a chunk holding more entities than one group's share is SPLIT across
+        // groups — otherwise a dense pile (mob farm, item heap) would serialize
+        // on one worker while the rest of the CPU idles in the tick barrier.
+        @Suppress("UNCHECKED_CAST")
+        val buckets = Array(count) { ArrayList<T>() }
+        val sizes = IntArray(count)
+        val target = (items.size + count - 1) / count
+        for (key in keys) {
+            val chunk = byKey.get(key)!!
+            var index = 0
+            while (index < chunk.size) {
+                var group = 0
+                for (i in 1 until count) {
+                    if (sizes[i] < sizes[group]) group = i
+                }
+                val room = maxOf(1, target - sizes[group])
+                val end = minOf(chunk.size, index + room)
+                while (index < end) {
+                    buckets[group].add(chunk[index])
+                    index++
+                    sizes[group]++
+                }
+            }
+        }
+        val groups = buckets.filterTo(ArrayList()) { it.isNotEmpty() }
+        if (groups.size <= 1) {
+            // Nothing can run in parallel; keep plain single-thread order.
+            for (group in groups) for (item in group) tick.accept(item)
+            return
+        }
+
+        // Capture the chunk snapshot on the server thread before the workers
+        // start: the items' chunks plus a ±4 chunk ring (collision, pathing —
+        // node evaluation reaches ~2x followRange — and neighbour queries), so
+        // almost all worker world reads are served locally by
+        // ServerChunkCacheMixin instead of hopping to this thread.
+        val level = currentServerLevel.get()
+        val snapshot: Long2ObjectOpenHashMap<LevelChunk>?
+        val positions: LongOpenHashSet
+        if (level != null) {
+            val source = level.chunkSource
+            positions = LongOpenHashSet()
+            for (key in keys) {
+                val cx = ChunkPos.getX(key)
+                val cz = ChunkPos.getZ(key)
+                for (dx in -4..4) {
+                    for (dz in -4..4) {
+                        positions.add(ChunkPos.pack(cx + dx, cz + dz))
+                    }
+                }
+            }
+            val map = Long2ObjectOpenHashMap<LevelChunk>(positions.size)
+            for (position in positions) {
+                val chunk = source.getChunkNow(ChunkPos.getX(position), ChunkPos.getZ(position)) ?: continue
+                map.put(position, chunk)
+            }
+            snapshot = map
+        } else {
+            positions = LongOpenHashSet()
+            snapshot = null
+        }
+        workerChunks = snapshot
+
+        // Copy the entity spatial index (ring-filtered, see
+        // EntityIndexSnapshot.capture) so worker reads are lock-free.
+        entityIndexSnapshot = level?.let {
+            val manager = (it as com.github.kusa233.coroutinemc.mixin.ServerLevelAccessor).entityManager
+            EntityIndexSnapshot.capture(
+                (manager as com.github.kusa233.coroutinemc.mixin.PersistentEntitySectionManagerAccessor).sectionStorage,
+                positions
+            )
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + dispatcher + CoroutineName("CoroutineMC"))
+        val failure = AtomicReference<Throwable?>()
+        val done = AtomicInteger(0)
+        val total = groups.size
+        val sources = chunkSources()
+        inGroupedTickFlag.set(true)
+        try {
+            groups.forEach { group ->
+                scope.launch {
+                    try {
+                        for (item in group) {
+                            if (failure.get() != null) return@launch
+                            try {
+                                tick.accept(item)
+                            } catch (t: Throwable) {
+                                failure.compareAndSet(null, t)
+                            }
+                        }
+                    } finally {
+                        done.incrementAndGet()
+                    }
+                }
+            }
+            // Vanilla's own recipe for blocking the main thread mid-tick (see
+            // ServerChunkCache.getChunk): keep polling the per-level chunk
+            // executors until all tick groups have finished, so the getChunk()
+            // hops from the worker threads keep getting served.
+            if (sources.isEmpty()) {
+                // No server-tick context (defensive): plain wait.
+                while (done.get() < total) {
+                    LockSupport.parkNanos(50_000L)
+                }
+            } else {
+                while (done.get() < total) {
+                    var progressed = false
+                    for (source in sources) {
+                        // pollTask() runs one queued main-thread task
+                        // (worker getChunk hops, distance manager updates).
+                        progressed = source.pollTask() || progressed
+                    }
+                    if (!progressed && done.get() < total) {
+                        // Queues idle: sleep briefly; a new task unparks us.
+                        LockSupport.parkNanos(100_000L)
+                    }
+                }
+            }
+        } finally {
+            inGroupedTickFlag.set(false)
+            workerChunks = null
+            entityIndexSnapshot = null
+            scope.cancel()
+            // Workers have joined; run the entity-index mutations the server
+            // thread deferred while it was serving the barrier pump.
+            drainDeferredEntityIndexMutations()
+        }
+        failure.get()?.let { throw it }
+    }
+}

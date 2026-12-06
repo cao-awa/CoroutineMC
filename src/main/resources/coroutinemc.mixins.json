@@ -4,6 +4,16 @@
   "package": "com.github.kusa233.coroutinemc.mixin",
   "compatibilityLevel": "JAVA_25",
   "mixins": [
+    "ClassInstanceMultiMapMixin",
+    "EntitySectionStorageMixin",
+    "EntityTickListMixin",
+    "LevelMixin",
+    "PersistentEntitySectionManagerAccessor",
+    "PersistentEntitySectionManagerCallbackMixin",
+    "PersistentEntitySectionManagerMixin",
+    "ServerChunkCacheMixin",
+    "ServerLevelAccessor",
+    "ServerLevelMixin"
   ],
   "injectors": {
     "defaultRequire": 1

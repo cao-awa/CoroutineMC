@@ -50,6 +50,9 @@ dependencies {
     implementation("net.fabricmc:fabric-language-kotlin:${project.property("kotlin_loader_version")}")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
 
+    // MixinExtras annotations (@WrapMethod); implementation ships with fabric-loader.
+    compileOnly("io.github.llamalad7:mixinextras-common:0.5.5")
+
     implementation("net.fabricmc.fabric-api:fabric-api:${project.property("fabric_version")}")
 }
 
