@@ -5,6 +5,7 @@
   "compatibilityLevel": "JAVA_25",
   "mixins": [
     "ClassInstanceMultiMapMixin",
+    "CollectingNeighborUpdaterMixin",
     "EntitySectionStorageMixin",
     "EntityTickListMixin",
     "LevelMixin",
@@ -12,6 +13,7 @@
     "PersistentEntitySectionManagerAccessor",
     "PersistentEntitySectionManagerCallbackMixin",
     "PersistentEntitySectionManagerMixin",
+    "ServerChunkCacheBroadcastMixin",
     "ServerChunkCacheMixin",
     "ServerLevelAccessor",
     "ServerLevelMixin"
