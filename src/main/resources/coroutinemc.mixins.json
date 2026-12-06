@@ -5,7 +5,9 @@
   "compatibilityLevel": "JAVA_25",
   "mixins": [
     "ClassInstanceMultiMapMixin",
+    "ChunkMapEntityMixin",
     "CollectingNeighborUpdaterMixin",
+    "EntityMixin",
     "EntitySectionStorageMixin",
     "EntityTickListMixin",
     "LevelMixin",

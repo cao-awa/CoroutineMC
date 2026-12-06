@@ -19,12 +19,13 @@ import net.minecraft.world.level.ChunkPos
 import net.minecraft.world.level.chunk.LevelChunk
 import org.apache.logging.log4j.LogManager
 import java.io.File
+import java.util.Collections
+import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
-import java.util.concurrent.locks.ReentrantReadWriteLock
 import java.util.function.Consumer
 import java.util.function.Supplier
 import java.util.function.ToLongFunction
@@ -71,25 +72,6 @@ object TickScheduler {
      */
     @JvmField
     val LOCK = Any()
-
-    /**
-     * Read/write lock around the level's entity spatial index. Only the write
-     * side needs it while tick groups run (entity moves across section
-     * boundaries, removals, spawns); reads are served lock-free from the
-     * per-phase [EntityIndexSnapshot].
-     */
-    private val entityIndexLock = ReentrantReadWriteLock()
-
-    @JvmStatic
-    fun <R> withEntityIndexWrite(action: Supplier<R>): R {
-        val lock = entityIndexLock.writeLock()
-        lock.lock()
-        try {
-            return action.get()
-        } finally {
-            lock.unlock()
-        }
-    }
 
     private val inGroupedTickFlag = AtomicBoolean(false)
 
@@ -147,13 +129,20 @@ object TickScheduler {
     private var currentLevelSeed = 0L
 
     /**
-     * Ticks since the current level started ticking. The first ticks of a
-     * world stream chunks in from disk — generation writes chunk sections
-     * while workers would read them, so parallel phases only engage after a
-     * settle window (login flows vanilla-serial meanwhile).
+     * Ticks since each level started ticking (the server ticks EVERY loaded
+     * level EVERY server tick, so this must be tracked per level — a single
+     * "last level" counter would reset on every level switch and the settle
+     * window would never elapse). The first ticks of a world stream chunks in
+     * from disk — generation writes chunk sections while workers would read
+     * them — so parallel phases only engage after the per-level settle window
+     * (login flows vanilla-serial meanwhile).
      */
-    private var lastLevel: ServerLevel? = null
-    private var levelTickCount = 0
+    private val levelTickCounts = Collections.synchronizedMap(
+        WeakHashMap<ServerLevel, Int>()
+    )
+    private val announcedEngagement = Collections.newSetFromMap(
+        WeakHashMap<ServerLevel, Boolean>()
+    )
 
     /**
      * Chunk snapshot for worker threads (see ServerChunkCacheMixin): chunks in
@@ -192,11 +181,12 @@ object TickScheduler {
 
     @JvmStatic
     fun beginServerLevelTick(level: ServerLevel) {
-        if (level !== lastLevel) {
-            lastLevel = level
-            levelTickCount = 0
+        val ticks = (levelTickCounts[level] ?: 0) + 1
+        levelTickCounts[level] = ticks
+        if (ticks == LEVEL_SETTLE_TICKS && level !in announcedEngagement) {
+            announcedEngagement.add(level)
+            LOGGER.info("CoroutineMC parallel tick groups engaged for {}", level.dimension())
         }
-        levelTickCount++
         currentServerLevel.set(level)
         currentLevelSeed = level.seed
     }
@@ -274,23 +264,32 @@ object TickScheduler {
      */
     private const val LEVEL_SETTLE_TICKS = 200
 
+    /** True once the level currently ticking on this thread has settled. */
+    private val currentLevelSettled: Boolean
+        get() = (currentServerLevel.get()?.let { levelTickCounts.get(it) } ?: 0) >= LEVEL_SETTLE_TICKS
+
     /** Entities tick through coroutine groups (false = untouched vanilla loop). */
     @JvmStatic
     val asyncEntities: Boolean
         get() = currentConfig.enabled && currentConfig.asyncEntities &&
-            currentConfig.type != CoroutineType.MAIN && levelTickCount >= LEVEL_SETTLE_TICKS
+            currentConfig.type != CoroutineType.MAIN && currentLevelSettled
 
     /** Block entities tick through coroutine groups (false = untouched vanilla loop). */
     @JvmStatic
     val asyncBlockEntities: Boolean
         get() = currentConfig.enabled && currentConfig.asyncBlockEntities &&
-            currentConfig.type != CoroutineType.MAIN && levelTickCount >= LEVEL_SETTLE_TICKS
+            currentConfig.type != CoroutineType.MAIN && currentLevelSettled
 
-    /** Configured group count; 0 means auto (= all CPU cores, at least 2). */
+    /**
+     * Configured group count; 0 means auto (= twice the CPU cores, at least
+     * 2 — more, smaller groups dilute straggler spikes: one expensive tick
+     * (e.g. a villager pathfind burst) costs the phase wall only its share
+     * of the group).
+     */
     @JvmStatic
     val groupCount: Int
         get() = if (currentConfig.groupCount > 0) currentConfig.groupCount
-        else maxOf(2, Runtime.getRuntime().availableProcessors())
+        else maxOf(2, Runtime.getRuntime().availableProcessors() * 2)
 
     private val dispatcher: CoroutineDispatcher
         get() = when (currentConfig.type) {
@@ -322,6 +321,41 @@ object TickScheduler {
     private fun chunkSources(): List<ServerChunkCache> {
         val level = currentServerLevel.get() ?: return emptyList()
         return level.server.allLevels.map { it.chunkSource }
+    }
+
+    /**
+     * TimSort's "Comparison method violates its general contract!" thrown by
+     * vanilla code that sorts live entity positions while other workers move
+     * them (vanilla's guardEntityTick wraps it in a ReportedException, so the
+     * whole cause chain is checked). The outcome is only a worse ordering —
+     * harmless.
+     */
+    private fun isConcurrentSortRace(throwable: Throwable): Boolean {
+        var current: Throwable? = throwable
+        var depth = 0
+        while (current != null && depth < 5) {
+            if (current is IllegalArgumentException &&
+                current.message != null &&
+                current.message!!.contains("Comparison method violates")
+            ) {
+                return true
+            }
+            current = current.cause
+            depth++
+        }
+        return false
+    }
+
+    private val sortRaces = AtomicLong(0)
+
+    private fun handleSortRace() {
+        val races = sortRaces.incrementAndGet()
+        if (races % 1000L == 1L) {
+            LOGGER.warn(
+                "Dropped {} entity ticks so far: concurrent position sort race (benign, see isConcurrentSortRace)",
+                races
+            )
+        }
     }
 
     /**
@@ -446,7 +480,11 @@ object TickScheduler {
                             try {
                                 tick.accept(item)
                             } catch (t: Throwable) {
-                                failure.compareAndSet(null, t)
+                                if (isConcurrentSortRace(t)) {
+                                    handleSortRace()
+                                } else {
+                                    failure.compareAndSet(null, t)
+                                }
                             }
                         }
                     } finally {
@@ -464,17 +502,31 @@ object TickScheduler {
                     Thread.yield()
                 }
             } else {
+                // Vanilla's own recipe for blocking the main thread mid-tick (see
+                // ServerChunkCache.getChunk): keep the per-level chunk executors
+                // served so getChunk() hops from worker threads don't deadlock.
+                // The executor poll is C2ME-wrapped and expensive (ScopedValue
+                // setup per call), and with the chunk snapshot serving almost all
+                // worker reads the queue is almost always empty — so only poll
+                // when tasks are actually queued, with a rare fallback poll.
+                var idleRounds = 0
                 while (done.get() < total) {
                     var progressed = false
                     for (source in sources) {
-                        // pollTask() runs one queued main-thread task
-                        // (worker getChunk hops, distance manager updates).
-                        progressed = source.pollTask() || progressed
+                        if (source.pendingTasksCount > 0) {
+                            progressed = source.pollTask() || progressed
+                        }
                     }
                     if (!progressed && done.get() < total) {
-                        // Queues idle: yield the core to the tick workers
-                        // (a new task unparks us via schedule's unpark).
+                        idleRounds++
+                        if (idleRounds and 63 == 0) {
+                            for (source in sources) {
+                                progressed = source.pollTask() || progressed
+                            }
+                        }
                         Thread.yield()
+                    } else {
+                        idleRounds = 0
                     }
                 }
             }

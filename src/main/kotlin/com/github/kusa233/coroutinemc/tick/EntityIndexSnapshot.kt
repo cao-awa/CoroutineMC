@@ -162,11 +162,56 @@ class EntityIndexSnapshot private constructor(
                     live.entities.forEach { entities.add(it) }
                     val copy = EntitySection(Entity::class.java, live.status)
                     entities.forEach { copy.add(it) }
+                    warmLithiumBuckets(copy)
                     entries.put(packedSection, SectionEntry(boundsOf(packedSection), copy, entities))
                 }
             }
             if (entries.isEmpty()) return null
             return EntityIndexSnapshot(entries)
+        }
+
+        /**
+         * Lithium's ClassInstanceMultiMap features (entity class groups for
+         * collision queries, ...) create their per-group buckets LAZILY on
+         * first read — a hidden write that races when several workers query
+         * the same section copy. Pre-warm every bucket here on the server
+         * thread so workers only ever read. No-op without lithium.
+         */
+        private val lithiumWarmer by lazy {
+            try {
+                val storageField = EntitySection::class.java.getDeclaredField("storage").apply {
+                    isAccessible = true
+                }
+                val getAll = storageField.type.methods.firstOrNull {
+                    it.name == "lithium\$getAllOfGroupType" && it.parameterCount == 1
+                }
+                val groups = getAll?.parameterTypes?.get(0)?.enumConstants
+                if (getAll != null && groups != null) {
+                    @Suppress("UNCHECKED_CAST")
+                    Warmer(storageField, getAll, groups as Array<Any?>)
+                } else {
+                    null
+                }
+            } catch (t: Throwable) {
+                null
+            }
+        }
+
+        private class Warmer(val storageField: java.lang.reflect.Field, val getAll: java.lang.reflect.Method, val groups: Array<Any?>) {
+            fun warm(section: EntitySection<Entity>) {
+                val multimap = storageField.get(section) ?: return
+                for (group in groups) {
+                    try {
+                        getAll.invoke(multimap, group)
+                    } catch (t: Throwable) {
+                        return
+                    }
+                }
+            }
+        }
+
+        private fun warmLithiumBuckets(copy: EntitySection<Entity>) {
+            lithiumWarmer?.warm(copy)
         }
     }
 }

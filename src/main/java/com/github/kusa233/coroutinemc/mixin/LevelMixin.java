@@ -6,6 +6,7 @@ import net.minecraft.world.TickRateManager;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.TickingBlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.util.RandomSource;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -14,6 +15,9 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -120,5 +124,46 @@ public abstract class LevelMixin {
                 this.blockEntityTickers.add(ticker);
             }
         }
+    }
+
+    /**
+     * Chunk writes are main-thread-only (C2ME even throws "Async chunk
+     * modification" on workers). Block changes triggered by worker entity
+     * ticks (villagers farming, sheep eating grass) are deferred to the end
+     * of the phase, where the drain runs them on the server thread in call
+     * order. Same-phase readers see the previous state for the rest of the
+     * phase — one phase of extra latency, otherwise vanilla semantics.
+     */
+    @WrapMethod(method = "setBlock(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;II)Z")
+    private boolean coroutinemc$deferredSetBlock(BlockPos pos, BlockState state, int flags, int recursionDepth, Operation<Boolean> original) {
+        if (!TickScheduler.isInGroupedTick() || TickScheduler.isServerTickThread()) {
+            return original.call(pos, state, flags, recursionDepth);
+        }
+        TickScheduler.deferEntityIndexMutation(() -> original.call(pos, state, flags, recursionDepth));
+        return true;
+    }
+
+    @WrapMethod(method = "removeBlock(Lnet/minecraft/core/BlockPos;Z)Z")
+    private boolean coroutinemc$deferredRemoveBlock(BlockPos pos, boolean includeFluids, Operation<Boolean> original) {
+        if (!TickScheduler.isInGroupedTick() || TickScheduler.isServerTickThread()) {
+            return original.call(pos, includeFluids);
+        }
+        TickScheduler.deferEntityIndexMutation(() -> original.call(pos, includeFluids));
+        return true;
+    }
+
+    /**
+     * blockEntityChanged marks the chunk save-dirty (ChunkMap.setChunkUnsaved
+     * — main-thread-only, C2ME throws on workers). Block entities ticking on
+     * workers call it constantly via setChanged(); defer the mark to the
+     * phase-end drain, where it runs on the server thread.
+     */
+    @WrapMethod(method = "blockEntityChanged(Lnet/minecraft/core/BlockPos;)V")
+    private void coroutinemc$deferredBlockEntityChanged(BlockPos pos, Operation<Void> original) {
+        if (!TickScheduler.isInGroupedTick() || TickScheduler.isServerTickThread()) {
+            original.call(pos);
+            return;
+        }
+        TickScheduler.deferEntityIndexMutation(() -> original.call(pos));
     }
 }
