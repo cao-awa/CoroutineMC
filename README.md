@@ -40,7 +40,7 @@ used when false.
 `enabled` used to toggle mod enable status.
 
 `coroutine_type` used to set which type coroutine will be used, default `default`, options: `default`, `unconfined`,
-`io`, when typed `main`, actually is `default`.
+`io`, when typed `main`, actually is `default`. if you don't know what you're doing, then don't change it.
 
 `group_count` used to set workers count, usually is `0` mean automatically set.
 

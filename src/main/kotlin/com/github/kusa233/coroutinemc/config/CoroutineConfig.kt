@@ -16,7 +16,7 @@ import java.io.File
  */
 class CoroutineConfig(
     val type: CoroutineType,
-    /** Number of coroutine groups per tick phase; 0 = auto (half the CPU cores, at least 2). */
+    /** Number of coroutine groups per tick phase; 0 is auto (2x the CPU cores, at least 2). */
     val groupCount: Int,
     /** Master switch; when false every tick phase runs on the vanilla single-threaded path. */
     var enabled: Boolean,

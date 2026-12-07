@@ -9,7 +9,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet
 import net.minecraft.server.level.ServerChunkCache
@@ -27,14 +26,13 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.function.Consumer
-import java.util.function.Supplier
 import java.util.function.ToLongFunction
 
 /**
  * Core scheduler of CoroutineMC.
  *
  * Every vanilla tick phase that we parallelize (entity ticks, block entity
- * ticks, chunk ticks) funnels through [runGrouped]:
+ * ticks) funnels through [runGrouped]:
  *
  *  1. Items are grouped by their chunk key; chunk keys are assigned to
  *     *groups* greedily so every group receives an equal share of items
@@ -52,14 +50,15 @@ import java.util.function.ToLongFunction
  *     server" behaviour instead of swallowing it.
  *
  * The wait in (3) is NOT a plain park: vanilla's chunk system only executes
- * on the server thread, and any world access from a worker
- * (`ServerChunkCache.getChunk`) hops a task back to the per-level
- * `mainThreadProcessor` executor and joins it. A merely-parked server thread
- * never serves those hops and the server deadlocks — chunks stop loading,
- * blocks stop updating. The barrier therefore repeatedly calls
- * `BlockableEventLoop.managedBlock` on every level's chunk executor — the
- * very mechanism vanilla itself uses whenever it must block the main thread
- * mid-tick — keeping the chunk system alive while the groups run.
+ * on the server thread, and any world access from a worker that misses the
+ * chunk snapshot (`ServerChunkCache.getChunk`) hops a task back to the
+ * per-level `mainThreadProcessor` executor and joins it. A merely-parked
+ * server thread never serves those hops and the server deadlocks. The
+ * barrier therefore polls each level's chunk executor on a coarse time gate
+ * (one burst every 500us) and parks between polls — each poll is wrapped by
+ * C2ME in a ScopedValue context whose setup cost rules out continuous
+ * polling, while the snapshot makes hops rare enough that half a millisecond
+ * of worst-case hop latency is acceptable.
  */
 object TickScheduler {
 
@@ -99,10 +98,11 @@ object TickScheduler {
     fun isServerTickThread(): Boolean = currentServerLevel.get() != null
 
     /**
-     * Entity-index mutations deferred by the server thread while tick groups
-     * run: the barrier pump must never block on the entity-index write lock,
-     * because a worker holding the lock may itself be waiting for the pump.
-     * Queued mutations are drained on the server thread after the groups join.
+     * Entity-index mutations deferred while tick groups run: the live index
+     * is never touched mid-phase (workers read the per-tick immutable
+     * snapshot instead), and the barrier pump must never block on shared
+     * structures. Queued mutations are drained on the server thread after
+     * the groups join.
      */
     private val deferredEntityIndexMutations = ConcurrentLinkedQueue<Runnable>()
 
@@ -154,8 +154,9 @@ object TickScheduler {
 
     /**
      * Immutable copy of the level's entity spatial index (see
-     * EntitySectionStorageMixin), captured per phase and served lock-free to
-     * every reader while tick groups run.
+     * EntitySectionStorageMixin), captured once per tick (see
+     * [SharedTickSnapshot]) and served lock-free to every reader while tick
+     * groups run.
      */
     @Volatile
     private var entityIndexSnapshot: EntityIndexSnapshot? = null

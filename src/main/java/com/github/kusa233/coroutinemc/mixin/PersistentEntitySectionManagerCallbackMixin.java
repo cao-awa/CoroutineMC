@@ -13,13 +13,12 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
  * removals (onRemove) mutate fastutil structures vanilla assumes are
  * single-threaded.
  *
- * All reads during a grouped tick are served from the per-phase immutable
+ * All reads during a grouped tick are served from the per-tick immutable
  * snapshot, so the live index does not need to be updated mid-phase at all:
- * worker callbacks are deferred and drained on the server thread in call
- * order after the groups join (the server thread's own callbacks take the
- * same deferral path so the barrier pump never blocks on this queue's
- * consumers). This keeps the hot path completely lock-free — a global write
- * lock here would serialize every moving entity across all workers.
+ * every callback — from workers or the server thread alike — is deferred to
+ * the phase-end drain, which runs them on the server thread in call order.
+ * This keeps the hot path completely lock-free; a global write lock here
+ * would serialize every moving entity across all workers.
  */
 @Mixin(targets = "net.minecraft.world.level.entity.PersistentEntitySectionManager$Callback")
 public abstract class PersistentEntitySectionManagerCallbackMixin {

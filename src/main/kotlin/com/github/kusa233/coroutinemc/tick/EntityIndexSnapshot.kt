@@ -14,7 +14,24 @@ import net.minecraft.world.level.entity.EntityTypeTest
 import net.minecraft.world.phys.AABB
 import java.util.stream.LongStream
 
-/** Immutable per-phase copy of the entity spatial index. */
+/**
+ * Immutable per-tick copy of the level's entity spatial index.
+ *
+ * Every read of the live [EntitySectionStorage] from a tick worker would have
+ * to take a lock (vanilla's fastutil trees are not thread-safe), and those
+ * locks turned out to be the parallel entity phase's dominant cost. Instead
+ * the index is copied once per tick on the server thread (shared by the
+ * entity and block entity phases, see SharedTickSnapshot) into real
+ * [EntitySection] instances with copied entity lists; workers read this
+ * snapshot without any synchronization, while entity moves/removals during
+ * the tick are deferred to the phase-end drain.
+ *
+ * Sections are additionally indexed by chunk column — the same organization
+ * vanilla uses — so a query visits only the columns overlapped by its AABB
+ * instead of scanning every loaded section. Reads within a tick therefore
+ * see the tick-start positions: the same one-tick-stale semantics the
+ * count-based grouping already implies for cross-group interactions.
+ */
 class EntityIndexSnapshot private constructor(
     private val sections: Long2ObjectRBTreeMap<SectionEntry>,
     private val columns: Long2ObjectRBTreeMap<Long2ObjectRBTreeMap<SectionEntry>>

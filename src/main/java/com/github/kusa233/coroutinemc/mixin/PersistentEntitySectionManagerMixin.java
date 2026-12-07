@@ -10,7 +10,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 /**
  * Entity spawns from worker threads (mob reinforcement, splitting slimes) and
  * chunk-status changes both mutate the level's entity manager. All readers
- * during a grouped tick are served from the per-phase immutable snapshot, so
+ * during a grouped tick are served from the per-tick immutable snapshot, so
  * every mutation — from workers or the barrier pump — is deferred to the
  * phase-end drain, which runs them on the server thread in call order. The
  * hot path stays lock-free (a global write lock here serialized every moving

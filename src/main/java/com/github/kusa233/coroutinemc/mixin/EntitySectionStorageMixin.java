@@ -21,7 +21,7 @@ import java.util.stream.Stream;
  * a plain lock around these reads becomes the dominant cost of the whole
  * tick (tens of thousands of contended acquisitions per tick, plus reader/
  * writer stalls reaching 100ms+). Instead, TickScheduler captures an
- * immutable [EntityIndexSnapshot] on the server thread at phase start, and
+ * immutable [EntityIndexSnapshot] on the server thread once per tick, and
  * all reads during a grouped tick — worker or barrier pump — are served
  * from that snapshot without any synchronization. Outside grouped ticks the
  * vanilla implementation runs untouched.

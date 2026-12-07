@@ -1,6 +1,7 @@
 package com.github.kusa233.coroutinemc.mixin;
 
 import com.github.kusa233.coroutinemc.tick.TickScheduler;
+import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -10,20 +11,29 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+
 /**
- * Fast path for worker-thread world access.
+ * Worker-thread world access against ServerChunkCache.
  *
- * Vanilla routes every non-main-thread chunk lookup
- * ({@code ServerChunkCache.getChunk}) through a task that hops back to the
- * server thread and joins it — even for already-loaded chunks. With tick
- * groups running on workers, every block read would pay that round trip and
- * the parallel phase ends up far slower than vanilla.
+ * <p><b>Chunk lookup fast path.</b> Vanilla routes every non-main-thread
+ * chunk lookup ({@code getChunk}) through a task that hops back to the server
+ * thread and joins it — even for already-loaded chunks. With tick groups
+ * running on workers, every block read would pay that round trip. Instead,
+ * TickScheduler captures a snapshot of the ticking region's chunks on the
+ * server thread (per tick, shared by both phases); worker lookups that hit
+ * the snapshot are served directly (a snapshot entry is a fully-loaded
+ * LevelChunk, which satisfies any requested status at or below FULL).
+ * A non-required out-of-snapshot lookup from a worker is answered with
+ * vanilla's "not loaded" result instead of hopping — hopping would drag
+ * chunk generation into the barrier pump, whose section writes race the
+ * workers' snapshot reads.</p>
  *
- * Instead, TickScheduler captures a snapshot of the ticking region's chunks
- * on the server thread at phase start; worker lookups that hit the snapshot
- * are served directly (a chunk snapshot entry is a fully-loaded LevelChunk,
- * which satisfies any requested status at or below FULL). Misses fall through
- * to the vanilla hop, which the tick barrier keeps served.
+ * <p><b>Broadcast serialization.</b> {@code blockChanged} flips per-section
+ * dirty bits on the chunk holder (a plain BitSet). Concurrent worker
+ * setBlocks race those bits and can lose block-change broadcasts; the tiny
+ * critical section is serialized while grouped ticks run.</p>
  */
 @Mixin(ServerChunkCache.class)
 public abstract class ServerChunkCacheMixin {
@@ -39,10 +49,6 @@ public abstract class ServerChunkCacheMixin {
             cir.setReturnValue(chunk);
             return;
         }
-        // Out-of-snapshot lookup from a worker: a non-required query gets
-        // vanilla's "not loaded" answer directly — hopping to the main thread
-        // would drag chunk generation into the barrier pump, whose section
-        // writes race the workers' snapshot reads.
         if (!required && TickScheduler.isWorkerTickThread()) {
             cir.setReturnValue(null);
         }
@@ -53,6 +59,17 @@ public abstract class ServerChunkCacheMixin {
         LevelChunk chunk = TickScheduler.getWorkerChunk(ChunkPos.pack(x, z));
         if (chunk != null) {
             cir.setReturnValue(chunk);
+        }
+    }
+
+    @WrapMethod(method = "blockChanged(Lnet/minecraft/core/BlockPos;)V")
+    private void coroutinemc$lockedBlockChanged(BlockPos pos, Operation<Void> original) {
+        if (!TickScheduler.isInGroupedTick()) {
+            original.call(pos);
+            return;
+        }
+        synchronized (this) {
+            original.call(pos);
         }
     }
 }

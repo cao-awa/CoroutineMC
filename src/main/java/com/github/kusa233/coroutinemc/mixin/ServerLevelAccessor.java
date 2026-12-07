@@ -6,7 +6,7 @@ import net.minecraft.world.level.entity.PersistentEntitySectionManager;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.gen.Accessor;
 
-/** Exposes ServerLevel's entity manager for the per-phase index snapshot. */
+/** Exposes ServerLevel's entity manager for the per-tick index snapshot. */
 @Mixin(ServerLevel.class)
 public interface ServerLevelAccessor {
 

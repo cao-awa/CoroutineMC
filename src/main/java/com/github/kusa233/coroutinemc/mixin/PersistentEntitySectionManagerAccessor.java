@@ -6,7 +6,7 @@ import net.minecraft.world.level.entity.PersistentEntitySectionManager;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.gen.Accessor;
 
-/** Exposes the entity manager's section storage for the per-phase snapshot. */
+/** Exposes the entity manager's section storage for the per-tick snapshot. */
 @Mixin(PersistentEntitySectionManager.class)
 public interface PersistentEntitySectionManagerAccessor {
 
