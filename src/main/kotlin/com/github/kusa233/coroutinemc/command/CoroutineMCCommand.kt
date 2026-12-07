@@ -91,11 +91,18 @@ object CoroutineMCCommand {
     private fun status(source: CommandSourceStack): Int {
         val config = TickScheduler.config
         val groups = TickScheduler.groupCount
+        val grouping = if (config.atomicChunkTick) {
+            // Whole-chunk greedy deal, weighted by entity count.
+            "chunk-atomic, weight-balanced"
+        } else {
+            // Chunks exceeding one group's share are split round-robin.
+            "count-balanced, chunks splittable"
+        }
         source.sendSuccess(
             {
                 Component.literal(
                     "CoroutineMC: enabled=${config.enabled}, dispatcher=${config.typeKey()}, " +
-                        "groups=$groups (count-balanced round-robin)"
+                        "groups=$groups ($grouping)"
                 )
             },
             false
