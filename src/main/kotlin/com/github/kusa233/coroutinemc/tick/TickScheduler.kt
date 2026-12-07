@@ -34,6 +34,7 @@ import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.LockSupport
 import java.util.function.Consumer
 import java.util.function.ToLongFunction
+import java.util.concurrent.atomic.LongAdder
 
 /**
  * Core scheduler of CoroutineMC.
@@ -206,20 +207,19 @@ object TickScheduler {
     private val foreignUpdaterEntries = AtomicLong(0)
 
     /**
-     * Rate-limited diagnostics for worker-side explosions (see
-     * ServerExplosionMixin): the TNT block-breaking chain has been verified
-     * thread-equal piece by piece, so if a machine still reports "async
-     * entities on, blocks don't explode" these logs carry the exact inputs
-     * of the failing explosions — center state/fluid, radius, interaction
-     * and destroyed count — one line per second, silent when explosions
-     * behave.
+     * Rate-limited explosion diagnostics (see ServerExplosionMixin), logged
+     * from BOTH the worker and the main thread: the reported "TNT on workers
+     * breaks no blocks" has the TNT detonating inside a lava source on the
+     * worker side — the question is whether vanilla detonates at the same
+     * spot (machine geometry, nothing to fix) or a different one (physics
+     * divergence in our stack). Diffing the two log lines answers it in one
+     * run. One line per second per side, silent when nothing explodes.
      */
-    private val workerExplosionLogAt = AtomicLong(0)
-    private val workerExplosionTotal = AtomicLong(0)
-    private val workerExplosionZeros = AtomicLong(0)
+    private val explosionLogAt = AtomicLong(0)
+    private val explosionStats = ConcurrentHashMap<String, LongAdder>()
 
     @JvmStatic
-    fun noteWorkerExplosion(
+    fun noteExplosion(
         center: Vec3,
         radius: Float,
         interaction: Any,
@@ -227,15 +227,24 @@ object TickScheduler {
         centerState: BlockState,
         centerFluid: FluidState
     ) {
-        workerExplosionTotal.incrementAndGet()
-        if (destroyed == 0) workerExplosionZeros.incrementAndGet()
+        val side = if (isWorkerTickThread()) "worker" else "main"
+        val stats = explosionStats.computeIfAbsent(side) { LongAdder() }
+        stats.increment()
+        if (destroyed == 0) {
+            explosionStats.computeIfAbsent("$side-zero") { LongAdder() }.increment()
+        }
         val now = System.nanoTime()
-        val last = workerExplosionLogAt.get()
-        if (now - last >= 1_000_000_000L && workerExplosionLogAt.compareAndSet(last, now)) {
+        val last = explosionLogAt.get()
+        if (now - last >= 1_000_000_000L && explosionLogAt.compareAndSet(last, now)) {
+            val worker = explosionStats.remove("worker")?.sum() ?: 0
+            val workerZero = explosionStats.remove("worker-zero")?.sum() ?: 0
+            val main = explosionStats.remove("main")?.sum() ?: 0
+            val mainZero = explosionStats.remove("main-zero")?.sum() ?: 0
             LOGGER.warn(
-                "Worker explosions: {} total, {} destroyed nothing. Last: center=({}, {}, {}) r={} interaction={} centerState={} centerFluid={}",
-                workerExplosionTotal.getAndSet(0),
-                workerExplosionZeros.getAndSet(0),
+                "Explosions in the last second: worker {}/{} destroyed nothing, main {}/{} destroyed nothing. Last ({}): center=({}, {}, {}) r={} interaction={} centerState={} centerFluid={}",
+                workerZero, worker,
+                mainZero, main,
+                side,
                 center.x, center.y, center.z,
                 radius, interaction, centerState, centerFluid
             )

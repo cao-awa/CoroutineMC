@@ -80,17 +80,18 @@ public abstract class ServerExplosionMixin {
     @WrapMethod(method = "explode()I")
     private int coroutinemc$diagnoseExplosion(Operation<Integer> original) {
         int destroyed = original.call();
-        if (TickScheduler.isWorkerTickThread()) {
-            BlockPos centerPos = BlockPos.containing(this.center);
-            TickScheduler.noteWorkerExplosion(
-                this.center,
-                this.radius,
-                this.blockInteraction,
-                destroyed,
-                this.level.getBlockState(centerPos),
-                this.level.getFluidState(centerPos)
-            );
-        }
+        // Log BOTH sides (worker and main thread): the open question is whether
+        // worker TNT detonates at a different position than vanilla (physics
+        // divergence) — diffing the two log lines settles it in one run.
+        BlockPos centerPos = BlockPos.containing(this.center);
+        TickScheduler.noteExplosion(
+            this.center,
+            this.radius,
+            this.blockInteraction,
+            destroyed,
+            this.level.getBlockState(centerPos),
+            this.level.getFluidState(centerPos)
+        );
         return destroyed;
     }
 }
