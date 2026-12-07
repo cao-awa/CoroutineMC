@@ -16,6 +16,7 @@
     "PersistentEntitySectionManagerCallbackMixin",
     "PersistentEntitySectionManagerMixin",
     "ServerChunkCacheMixin",
+    "ServerExplosionMixin",
     "ServerLevelAccessor",
     "ServerLevelMixin"
   ],
