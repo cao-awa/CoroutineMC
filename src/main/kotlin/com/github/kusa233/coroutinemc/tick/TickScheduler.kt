@@ -23,6 +23,7 @@ import org.apache.logging.log4j.LogManager
 import java.io.File
 import java.util.Collections
 import java.util.WeakHashMap
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -80,6 +81,15 @@ object TickScheduler {
      * Guards vanilla collections that are mutated from tick worker threads
      * while the server thread is in the barrier (e.g. [net.minecraft.world.level.entity.EntityTickList]
      * and Level's block entity ticker lists). Never held while ticking.
+     *
+     * CONSTRAINT — code inside a LOCK critical section must never call
+     * anything that can hop back to the main thread (getChunk on a worker
+     * misses the snapshot, Level.getBlockState beyond the ring, …). A worker
+     * holding LOCK while parked on a hop means the main thread's pump can
+     * serve that hop only after acquiring LOCK — which the worker still
+     * holds — classic deadlock. Every current user (add/remove/contains on
+     * EntityTickList, addBlockEntityTicker routing) is a pure in-memory
+     * operation; keep it that way.
      */
     @JvmField
     val LOCK = Any()
@@ -147,9 +157,21 @@ object TickScheduler {
      * writes land here first so every same-phase reader sees them; the drain
      * replays them onto the real chunks on the server thread in call order.
      * Values are [BlockState]s plus the [BLOCK_REMOVED] marker for removes.
+     *
+     * ConcurrentHashMap, NOT fastutil: workers call recordWorkerSetBlock and
+     * getWorkerOverlayBlockState concurrently, and a fastutil open-addressing
+     * table has no concurrency story — one thread rehashing while another
+     * writes drops entries silently (no crash, just a lost block write the
+     * overlay read and the drained chunk then disagree on). The boxing cost
+     * of Long keys is acceptable because writes are the low-frequency path.
+     *
+     * The overlay's lifecycle is exactly ONE phase: created before the
+     * groups launch, drained and cleared after they join. It must never
+     * survive into the next phase — stale overlay entries would mask real
+     * chunk states for every worker read.
      */
     @Volatile
-    private var blockOverlay: Long2ObjectOpenHashMap<Any>? = null
+    private var blockOverlay: ConcurrentHashMap<Long, Any>? = null
 
     /** Marker overlay value: "removeBlock was called here, fluid-or-air applies". */
     @JvmStatic
@@ -162,6 +184,19 @@ object TickScheduler {
     @JvmStatic
     fun recordWorkerSetBlock(pos: BlockPos, state: BlockState) {
         blockOverlay?.put(pos.asLong(), state)
+    }
+
+    /** Replay of a worker's overlay write failed at drain time — diagnose it. */
+    @JvmStatic
+    fun warnOverlayWriteLost(pos: BlockPos, expected: BlockState) {
+        val level = overlayLevel
+        val actual = level?.getBlockState(pos)
+        LOGGER.warn(
+            "Overlay write lost at {}: expected {}, chunk holds {} — vanilla dropped the setBlock replay",
+            pos.toShortString(),
+            expected,
+            actual
+        )
     }
 
     @JvmStatic
@@ -177,7 +212,8 @@ object TickScheduler {
     fun getWorkerOverlayBlockState(pos: BlockPos): BlockState? {
         if (!inGroupedTickFlag.get()) return null
         if (currentServerLevel.get() != null) return null
-        val value = blockOverlay?.get(pos.asLong()) ?: return null
+        val overlay = blockOverlay ?: return null
+        val value = overlay.get(pos.asLong()) ?: return null
         if (value !== BLOCK_REMOVED) {
             @Suppress("UNCHECKED_CAST")
             return value as BlockState
@@ -581,7 +617,7 @@ object TickScheduler {
             EntityIndexSnapshot.capture(
                 (manager as com.github.kusa233.coroutinemc.mixin.PersistentEntitySectionManagerAccessor).sectionStorage,
                 positions
-            ) ?: EntityIndexSnapshot.EMPTY
+            )
         }
 
         val scope = CoroutineScope(SupervisorJob() + dispatcher + CoroutineName("CoroutineMC"))
@@ -590,7 +626,7 @@ object TickScheduler {
         val total = groups.size
         val sources = chunkSources()
         val stamp = tickPhaseStamp.incrementAndGet()
-        blockOverlay = Long2ObjectOpenHashMap()
+        blockOverlay = ConcurrentHashMap()
         overlayLevel = level
         drainFailure.set(null)
         val phaseStartNanos = System.nanoTime()
@@ -636,14 +672,18 @@ object TickScheduler {
             // complete into a stack dump + tick failure instead of a silent
             // infinite spin.
             if (sources.isEmpty()) {
-                // No server-tick context (defensive): plain wait.
-                while (done.get() < total) {
+                // No server-tick context (defensive): plain wait. The loop
+                // MUST also stop on the watchdog — a fired watchdog that only
+                // logs leaves the server spinning forever with a stack dump
+                // nobody acts on; breaking the loop turns the timeout into a
+                // real tick failure.
+                while (done.get() < total && !watchDogFired.get()) {
                     checkWatchdog(watchDogFired, phaseStartNanos, done, total, sources, failure)
                     LockSupport.parkNanos(50_000L)
                 }
             } else {
                 var idleRounds = 0
-                while (done.get() < total) {
+                while (done.get() < total && !watchDogFired.get()) {
                     checkWatchdog(watchDogFired, phaseStartNanos, done, total, sources, failure)
                     var progressed = false
                     for (source in sources) {
@@ -668,13 +708,28 @@ object TickScheduler {
             inGroupedTickFlag.set(previousInGroupedTick)
             workerChunks = null
             entityIndexSnapshot = null
-            blockOverlay = null
             overlayLevel = null
             scope.cancel()
-            // Workers have joined; run the main-thread work deferred while
-            // the server thread was serving the barrier pump. Drain failures
-            // are re-thrown as tick exceptions below.
-            drainDeferredMainThreadWork()
+            if (watchDogFired.get()) {
+                // Timeout path: workers may STILL be running (tick.accept has
+                // no suspension points, so scope.cancel() cannot stop them),
+                // and draining the deferred queue now would race them on the
+                // same world structures. Drop the overlay instead — it is
+                // phase-local scratch that must never leak into the next
+                // phase — and let the thrown timeout crash the tick; the
+                // world state is already suspect, a crash report is the
+                // honest outcome.
+                blockOverlay?.clear()
+                blockOverlay = null
+                deferredMainThreadWork.clear()
+            } else {
+                // Normal path: overlay lifecycle = one phase. Clear it before
+                // the drain so the drain's chunk writes are the single source
+                // of truth again for subsequent phases' reads.
+                blockOverlay?.clear()
+                blockOverlay = null
+                drainDeferredMainThreadWork()
+            }
         }
         failure.get()?.let { throw it }
         drainFailure.get()?.let { throw it }
