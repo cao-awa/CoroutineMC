@@ -21,10 +21,17 @@ import java.util.stream.Stream;
  * a plain lock around these reads becomes the dominant cost of the whole
  * tick (tens of thousands of contended acquisitions per tick, plus reader/
  * writer stalls reaching 100ms+). Instead, TickScheduler captures an
- * immutable [EntityIndexSnapshot] on the server thread once per tick, and
+ * immutable [EntityIndexSnapshot] on the server thread once per phase, and
  * all reads during a grouped tick — worker or barrier pump — are served
  * from that snapshot without any synchronization. Outside grouped ticks the
  * vanilla implementation runs untouched.
+ *
+ * Box queries whose AABB pokes OUT of the snapshot's capture ring fall back
+ * to the vanilla path (a hop to the main thread): the ring only copied
+ * sections inside it, so serving such a box from the snapshot would
+ * silently drop every entity in the un-copied part — structure checks and
+ * cross-chunk searches would get a wrong answer with no error and no log.
+ * One hop costs microseconds; a wrong answer is invisible.
  */
 @SuppressWarnings({"unchecked", "rawtypes"})
 @Mixin(EntitySectionStorage.class)
@@ -33,7 +40,7 @@ public abstract class EntitySectionStorageMixin {
     @WrapMethod(method = "getEntities(Lnet/minecraft/world/phys/AABB;Lnet/minecraft/util/AbortableIterationConsumer;)V")
     private void coroutinemc$snapshotGetEntities(AABB box, AbortableIterationConsumer consumer, Operation<Void> original) {
         EntityIndexSnapshot snapshot = TickScheduler.getEntityIndexSnapshot();
-        if (snapshot == null) {
+        if (snapshot == null || !snapshot.isBoxFullyInsideRing(box)) {
             original.call(box, consumer);
             return;
         }
@@ -43,7 +50,7 @@ public abstract class EntitySectionStorageMixin {
     @WrapMethod(method = "getEntities(Lnet/minecraft/world/level/entity/EntityTypeTest;Lnet/minecraft/world/phys/AABB;Lnet/minecraft/util/AbortableIterationConsumer;)V")
     private void coroutinemc$snapshotGetEntitiesTyped(EntityTypeTest type, AABB box, AbortableIterationConsumer consumer, Operation<Void> original) {
         EntityIndexSnapshot snapshot = TickScheduler.getEntityIndexSnapshot();
-        if (snapshot == null) {
+        if (snapshot == null || !snapshot.isBoxFullyInsideRing(box)) {
             original.call(type, box, consumer);
             return;
         }
@@ -53,7 +60,7 @@ public abstract class EntitySectionStorageMixin {
     @WrapMethod(method = "forEachAccessibleNonEmptySection(Lnet/minecraft/world/phys/AABB;Lnet/minecraft/util/AbortableIterationConsumer;)V")
     private void coroutinemc$snapshotForEachSection(AABB box, AbortableIterationConsumer consumer, Operation<Void> original) {
         EntityIndexSnapshot snapshot = TickScheduler.getEntityIndexSnapshot();
-        if (snapshot == null) {
+        if (snapshot == null || !snapshot.isBoxFullyInsideRing(box)) {
             original.call(box, consumer);
             return;
         }
