@@ -1,12 +1,25 @@
 package com.github.kusa233.coroutinemc.mixin;
 
+import com.github.kusa233.coroutinemc.tick.TickScheduler;
+import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.RandomSource;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.Explosion;
+import net.minecraft.world.level.ExplosionDamageCalculator;
 import net.minecraft.world.level.ServerExplosion;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.phys.Vec3;
 import org.objectweb.asm.Opcodes;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Redirect;
+
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 
 /**
  * ServerExplosion reads the level's RandomSource through the RAW FIELD
@@ -25,9 +38,25 @@ import org.spongepowered.asm.mixin.injection.Redirect;
  * inside a grouped tick gets the per-(phase, group) random stream, the
  * server thread gets the untouched vanilla field. Explosion randomness
  * keeps vanilla distributions either way.
+ *
+ * The explode() wrap below is a rate-limited diagnostic for the reported
+ * "TNT on workers breaks no blocks" bug: every value the block-breaking
+ * chain computes has been verified thread-equal (game rules, interaction
+ * switch, ray attenuation, shouldBlockExplode), so if the symptom persists
+ * the log names the exact inputs of a failing explosion — center state and
+ * fluid, radius, interaction, destroyed count — instead of another blind
+ * fix round.
  */
 @Mixin(ServerExplosion.class)
 public abstract class ServerExplosionMixin {
+
+    @Shadow @Final private ServerLevel level;
+
+    @Shadow @Final private Vec3 center;
+
+    @Shadow @Final private float radius;
+
+    @Shadow @Final private Explosion.BlockInteraction blockInteraction;
 
     @Redirect(
         method = {
@@ -47,4 +76,22 @@ public abstract class ServerExplosionMixin {
         // accessor returning this.random — identical to the redirected read.
         return level.getRandom();
     }
+
+    @WrapMethod(method = "explode()I")
+    private int coroutinemc$diagnoseExplosion(Operation<Integer> original) {
+        int destroyed = original.call();
+        if (TickScheduler.isWorkerTickThread()) {
+            BlockPos centerPos = BlockPos.containing(this.center);
+            TickScheduler.noteWorkerExplosion(
+                this.center,
+                this.radius,
+                this.blockInteraction,
+                destroyed,
+                this.level.getBlockState(centerPos),
+                this.level.getFluidState(centerPos)
+            );
+        }
+        return destroyed;
+    }
 }
+

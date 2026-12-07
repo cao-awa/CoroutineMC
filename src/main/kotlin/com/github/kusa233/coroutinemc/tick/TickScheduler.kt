@@ -20,6 +20,7 @@ import net.minecraft.world.level.block.state.BlockState
 import net.minecraft.world.level.chunk.LevelChunk
 import net.minecraft.world.level.material.FluidState
 import net.minecraft.world.level.material.Fluids
+import net.minecraft.world.phys.Vec3
 import org.apache.logging.log4j.LogManager
 import java.io.File
 import java.util.Collections
@@ -203,6 +204,43 @@ object TickScheduler {
     }
 
     private val foreignUpdaterEntries = AtomicLong(0)
+
+    /**
+     * Rate-limited diagnostics for worker-side explosions (see
+     * ServerExplosionMixin): the TNT block-breaking chain has been verified
+     * thread-equal piece by piece, so if a machine still reports "async
+     * entities on, blocks don't explode" these logs carry the exact inputs
+     * of the failing explosions — center state/fluid, radius, interaction
+     * and destroyed count — one line per second, silent when explosions
+     * behave.
+     */
+    private val workerExplosionLogAt = AtomicLong(0)
+    private val workerExplosionTotal = AtomicLong(0)
+    private val workerExplosionZeros = AtomicLong(0)
+
+    @JvmStatic
+    fun noteWorkerExplosion(
+        center: Vec3,
+        radius: Float,
+        interaction: Any,
+        destroyed: Int,
+        centerState: BlockState,
+        centerFluid: FluidState
+    ) {
+        workerExplosionTotal.incrementAndGet()
+        if (destroyed == 0) workerExplosionZeros.incrementAndGet()
+        val now = System.nanoTime()
+        val last = workerExplosionLogAt.get()
+        if (now - last >= 1_000_000_000L && workerExplosionLogAt.compareAndSet(last, now)) {
+            LOGGER.warn(
+                "Worker explosions: {} total, {} destroyed nothing. Last: center=({}, {}, {}) r={} interaction={} centerState={} centerFluid={}",
+                workerExplosionTotal.getAndSet(0),
+                workerExplosionZeros.getAndSet(0),
+                center.x, center.y, center.z,
+                radius, interaction, centerState, centerFluid
+            )
+        }
+    }
 
     /**
      * Phase-local block overlay (see LevelMixin): worker setBlock/removeBlock
