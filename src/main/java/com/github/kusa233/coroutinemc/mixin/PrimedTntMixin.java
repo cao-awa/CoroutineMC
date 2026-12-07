@@ -45,8 +45,12 @@ public abstract class PrimedTntMixin {
         if (!TickScheduler.isWorkerTickThread()) {
             return;
         }
-        if (self.tickCount > 2) {
-            return; // first three ticks per entity are enough
+        // First three ticks (spawn pop + fall start) and every eighth tick
+        // after that: the earlier trace proved movement starts normally, so
+        // the stall — worker TNT detonates at spawn height — happens
+        // somewhere along the descent. This window covers the whole fall.
+        if (self.tickCount > 2 && (self.tickCount & 7) != 0) {
+            return;
         }
         PrimedTnt tnt = (PrimedTnt) (Object) this;
         ServerLevel level = (ServerLevel) self.level();
