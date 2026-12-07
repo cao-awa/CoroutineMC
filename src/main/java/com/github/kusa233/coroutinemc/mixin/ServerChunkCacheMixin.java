@@ -22,13 +22,11 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
  * thread and joins it — even for already-loaded chunks. With tick groups
  * running on workers, every block read would pay that round trip. Instead,
  * TickScheduler captures a snapshot of the ticking region's chunks on the
- * server thread (per tick, shared by both phases); worker lookups that hit
- * the snapshot are served directly (a snapshot entry is a fully-loaded
- * LevelChunk, which satisfies any requested status at or below FULL).
- * A non-required out-of-snapshot lookup from a worker is answered with
- * vanilla's "not loaded" result instead of hopping — hopping would drag
- * chunk generation into the barrier pump, whose section writes race the
- * workers' snapshot reads.</p>
+ * server thread (captured once per phase — the entity and block entity
+ * phases re-capture because entity positions moved in between; worker
+ * lookups that hit the snapshot are served directly (a snapshot entry is a
+ * fully-loaded LevelChunk, which satisfies any requested status at or below
+ * FULL).</p>
  *
  * <p><b>Broadcast serialization.</b> {@code blockChanged} flips per-section
  * dirty bits on the chunk holder (a plain BitSet). Concurrent worker
