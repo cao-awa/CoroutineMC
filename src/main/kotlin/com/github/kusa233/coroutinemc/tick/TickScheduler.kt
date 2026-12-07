@@ -141,16 +141,54 @@ object TickScheduler {
     private val drainFailure = AtomicReference<Throwable?>()
 
     private fun drainDeferredMainThreadWork() {
-        while (true) {
-            val work = deferredMainThreadWork.poll() ?: break
-            try {
-                work.run()
-            } catch (t: Throwable) {
-                LOGGER.error("Deferred main-thread work failed (re-thrown as tick exception)", t)
-                drainFailure.compareAndSet(null, t)
+        // Drain window flag: CollectingNeighborUpdaterMixin serializes the
+        // neighbor-update queue against this window too (see the why there —
+        // a late worker or pumped task interleaving with the replays corrupts
+        // the updater's ArrayDeque). The replays themselves are serial, so the
+        // extra monitor is uncontended and near-free.
+        foreignUpdaterEntries.set(0)
+        drainingMainThreadWork.set(true)
+        try {
+            while (true) {
+                val work = deferredMainThreadWork.poll() ?: break
+                try {
+                    work.run()
+                } catch (t: Throwable) {
+                    LOGGER.error("Deferred main-thread work failed (re-thrown as tick exception)", t)
+                    drainFailure.compareAndSet(null, t)
+                }
             }
+        } finally {
+            drainingMainThreadWork.set(false)
         }
     }
+
+    /** True while deferred setBlock replays run on the server thread (drain window). */
+    private val drainingMainThreadWork = AtomicBoolean(false)
+
+    @JvmStatic
+    fun isDrainingMainThreadWork(): Boolean = drainingMainThreadWork.get()
+
+    /**
+     * A non-server thread entered the neighbor updater during the drain
+     * window — the exact interleaving that corrupts its unsynchronized
+     * ArrayDeque (NoSuchElementException at pop). Rate-limited to the first
+     * occurrence per window: every extra one is counted, not logged.
+     */
+    @JvmStatic
+    fun warnForeignUpdaterEntry() {
+        val count = foreignUpdaterEntries.incrementAndGet()
+        if (count == 1L) {
+            LOGGER.warn(
+                "Non-server thread touched the neighbor updater during the deferred drain (count so far: {}); " +
+                    "this interleaving corrupts vanilla's update queue",
+                count,
+                RuntimeException("foreign updater entry (first in this drain)")
+            )
+        }
+    }
+
+    private val foreignUpdaterEntries = AtomicLong(0)
 
     /**
      * Phase-local block overlay (see LevelMixin): worker setBlock/removeBlock
@@ -705,27 +743,33 @@ object TickScheduler {
                 }
             }
         } finally {
-            inGroupedTickFlag.set(previousInGroupedTick)
             workerChunks = null
             entityIndexSnapshot = null
             overlayLevel = null
             scope.cancel()
             if (watchDogFired.get()) {
                 // Timeout path: workers may STILL be running (tick.accept has
-                // no suspension points, so scope.cancel() cannot stop them),
-                // and draining the deferred queue now would race them on the
-                // same world structures. Drop the overlay instead — it is
-                // phase-local scratch that must never leak into the next
-                // phase — and let the thrown timeout crash the tick; the
-                // world state is already suspect, a crash report is the
-                // honest outcome.
+                // no suspension points, so scope.cancel() cannot stop them).
+                // The in-grouped flag deliberately STAYS TRUE here: restoring
+                // it would flip every late worker's setBlock to the direct
+                // path — real chunk writes and full neighbor cascades on
+                // worker threads while the main thread unwinds the crashing
+                // tick, interleaving on the updater's unsynchronized queue.
+                // Keeping the workers on the deferred protocol costs nothing
+                // (the tick is already failing) and leaves the world untouched
+                // behind the crash report.
                 blockOverlay?.clear()
                 blockOverlay = null
                 deferredMainThreadWork.clear()
             } else {
-                // Normal path: overlay lifecycle = one phase. Clear it before
-                // the drain so the drain's chunk writes are the single source
-                // of truth again for subsequent phases' reads.
+                // Normal path: restore the flag BEFORE the drain so the
+                // drain's replays take every mixin's vanilla path, and the
+                // neighbor-updater serialization switches to the drain
+                // window flag instead.
+                inGroupedTickFlag.set(previousInGroupedTick)
+                // Overlay lifecycle = one phase. Clear it before the drain
+                // so the drain's chunk writes are the single source of truth
+                // again for subsequent phases' reads.
                 blockOverlay?.clear()
                 blockOverlay = null
                 drainDeferredMainThreadWork()
