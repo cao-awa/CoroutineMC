@@ -1,5 +1,6 @@
 package com.github.kusa233.coroutinemc.command
 
+import com.github.kusa233.coroutinemc.config.CoroutineType
 import com.github.kusa233.coroutinemc.tick.TickScheduler
 import com.mojang.brigadier.arguments.BoolArgumentType
 import com.mojang.brigadier.context.CommandContext
@@ -110,10 +111,21 @@ object CoroutineMCCommand {
         source.sendSuccess(
             {
                 Component.literal(
-                    "CoroutineMC: effective async flags: entities=${TickScheduler.asyncEntities}, " +
-                        "block_entities=${TickScheduler.asyncBlockEntities} " +
-                        "(configured: entities=${config.asyncEntities}, " +
-                        "block_entities=${config.asyncBlockEntities})"
+                    // "Effective" here must NOT read the mid-tick gate
+                    // (TickScheduler.asyncEntities): that value folds in the
+                    // per-level settle window, which is decided from a
+                    // ThreadLocal only published while ServerLevel.tick runs
+                    // on the server thread — a command executes outside that
+                    // window and would always read false, misreporting a
+                    // working scheduler as disabled. The config view plus the
+                    // settle-window note is the honest status.
+                    "CoroutineMC: async flags: entities=${config.asyncEntities}, " +
+                        "block_entities=${config.asyncBlockEntities}" +
+                        if (config.enabled && config.type != CoroutineType.MAIN) {
+                            " (engages once each level passes its 200-tick settle window)"
+                        } else {
+                            " (inactive: enabled=${config.enabled}, type=${config.typeKey()})"
+                        }
                 )
             },
             false

@@ -20,7 +20,6 @@ import net.minecraft.world.level.block.state.BlockState
 import net.minecraft.world.level.chunk.LevelChunk
 import net.minecraft.world.level.material.FluidState
 import net.minecraft.world.level.material.Fluids
-import net.minecraft.world.phys.Vec3
 import org.apache.logging.log4j.LogManager
 import java.io.File
 import java.util.Collections
@@ -34,7 +33,6 @@ import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.LockSupport
 import java.util.function.Consumer
 import java.util.function.ToLongFunction
-import java.util.concurrent.atomic.LongAdder
 
 /**
  * Core scheduler of CoroutineMC.
@@ -205,85 +203,6 @@ object TickScheduler {
     }
 
     private val foreignUpdaterEntries = AtomicLong(0)
-
-    /**
-     * Per-tick movement trace for worker-side primed TNT, first three ticks
-     * of each entity (see PrimedTntMixin): the worker-side TNT detonates at
-     * its spawn height inside the lava while vanilla's falls to the working
-     * spot — this trace shows what tick()/move() actually do per step, with
-     * the entity's own position in BOTH views (overlay-injected
-     * Level.getBlockState and the raw chunk read collision consumes).
-     */
-    @JvmStatic
-    fun notePrimedTntTrace(
-        fuse: Int,
-        tickCount: Int,
-        head: Boolean,
-        x: Double,
-        y: Double,
-        z: Double,
-        dx: Double,
-        dy: Double,
-        dz: Double,
-        onGround: Boolean,
-        verticalCollision: Boolean,
-        levelView: BlockState?,
-        rawView: BlockState?
-    ) {
-        LOGGER.warn(
-            "TNT trace {} fuse={} tick={} pos=({}, {}, {}) delta=({}, {}, {}) onGround={} vCollide={} levelView={} rawView={}",
-            if (head) "[head]" else "[tail]",
-            fuse, tickCount,
-            String.format("%.3f", x), String.format("%.3f", y), String.format("%.3f", z),
-            String.format("%.3f", dx), String.format("%.3f", dy), String.format("%.3f", dz),
-            onGround, verticalCollision, levelView, rawView
-        )
-    }
-
-    /**
-     * Rate-limited explosion diagnostics (see ServerExplosionMixin), logged
-     * from BOTH the worker and the main thread: the reported "TNT on workers
-     * breaks no blocks" has the TNT detonating inside a lava source on the
-     * worker side — the question is whether vanilla detonates at the same
-     * spot (machine geometry, nothing to fix) or a different one (physics
-     * divergence in our stack). Diffing the two log lines answers it in one
-     * run. One line per second per side, silent when nothing explodes.
-     */
-    private val explosionLogAt = AtomicLong(0)
-    private val explosionStats = ConcurrentHashMap<String, LongAdder>()
-
-    @JvmStatic
-    fun noteExplosion(
-        center: Vec3,
-        radius: Float,
-        interaction: Any,
-        destroyed: Int,
-        centerState: BlockState,
-        centerFluid: FluidState
-    ) {
-        val side = if (isWorkerTickThread()) "worker" else "main"
-        val stats = explosionStats.computeIfAbsent(side) { LongAdder() }
-        stats.increment()
-        if (destroyed == 0) {
-            explosionStats.computeIfAbsent("$side-zero") { LongAdder() }.increment()
-        }
-        val now = System.nanoTime()
-        val last = explosionLogAt.get()
-        if (now - last >= 1_000_000_000L && explosionLogAt.compareAndSet(last, now)) {
-            val worker = explosionStats.remove("worker")?.sum() ?: 0
-            val workerZero = explosionStats.remove("worker-zero")?.sum() ?: 0
-            val main = explosionStats.remove("main")?.sum() ?: 0
-            val mainZero = explosionStats.remove("main-zero")?.sum() ?: 0
-            LOGGER.warn(
-                "Explosions in the last second: worker {}/{} destroyed nothing, main {}/{} destroyed nothing. Last ({}): center=({}, {}, {}) r={} interaction={} centerState={} centerFluid={}",
-                workerZero, worker,
-                mainZero, main,
-                side,
-                center.x, center.y, center.z,
-                radius, interaction, centerState, centerFluid
-            )
-        }
-    }
 
     /**
      * Phase-local block overlay (see LevelMixin): worker setBlock/removeBlock
@@ -544,7 +463,13 @@ object TickScheduler {
     private val currentLevelSettled: Boolean
         get() = (currentServerLevel.get()?.let { levelTickCounts.get(it) } ?: 0) >= LEVEL_SETTLE_TICKS
 
-    /** Entities tick through coroutine groups (false = untouched vanilla loop). */
+    /**
+     * Entities tick through coroutine groups (false = untouched vanilla
+     * loop). MID-TICK CONTRACT: folds in the per-level settle window, which
+     * is decided from the server-tick ThreadLocal — this value is only
+     * meaningful when queried inside ServerLevel.tick (the mixin gates are);
+     * outside a tick (e.g. a command) it reads false regardless of reality.
+     */
     @JvmStatic
     val asyncEntities: Boolean
         get() = currentConfig.enabled && currentConfig.asyncEntities &&

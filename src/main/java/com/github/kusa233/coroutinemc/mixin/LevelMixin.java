@@ -5,7 +5,9 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.world.TickRateManager;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.TickingBlockEntity;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.util.RandomSource;
@@ -189,6 +191,35 @@ public abstract class LevelMixin {
         if (overlay != null) {
             cir.setReturnValue(overlay);
         }
+    }
+
+    /**
+     * Workers must see the chunk's REAL block entities. Lithium's block
+     * entity retrieval gate (block_entity_retrieval.LevelMixin) hard-returns
+     * null for any non-main-thread caller on the server — its single-thread
+     * assumption. With entity groups on workers that broke every
+     * BE-dependent read silently: the moving-piston collision shape comes
+     * from PistonMovingBlockEntity (progress-based); a null BE yields an
+     * EMPTY shape, turning piston heads into phantoms that precision-timed
+     * TNT machines depend on — the traced machine launched its TNT through
+     * phantom heads, lost ~8 ticks of channel drift per cycle, and
+     * detonated inside the lava instead of at the cobble. Routing the
+     * worker's lookup straight to the chunk's own BE map (CHECK variant —
+     * a worker must never CREATE a block entity) restores the data; the
+     * phase launch provides the happens-before edge for every main-thread
+     * BE-map write that ran before the phase (block events precede the
+     * entity phase, BE ticks follow it).
+     */
+    @Inject(method = "getBlockEntity(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/entity/BlockEntity;", at = @At("HEAD"), cancellable = true)
+    private void coroutinemc$workerBlockEntity(BlockPos pos, CallbackInfoReturnable<BlockEntity> cir) {
+        if (!TickScheduler.isWorkerTickThread()) {
+            return;
+        }
+        LevelChunk chunk = ((Level) (Object) this).getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+        if (chunk == null) {
+            return; // outside the loaded area: let vanilla decide
+        }
+        cir.setReturnValue(chunk.getBlockEntity(pos, LevelChunk.EntityCreationType.CHECK));
     }
 
     /**
