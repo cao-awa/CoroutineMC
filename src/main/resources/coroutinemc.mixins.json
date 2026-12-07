@@ -15,6 +15,7 @@
     "PersistentEntitySectionManagerAccessor",
     "PersistentEntitySectionManagerCallbackMixin",
     "PersistentEntitySectionManagerMixin",
+    "PrimedTntMixin",
     "ServerChunkCacheMixin",
     "ServerExplosionMixin",
     "ServerLevelAccessor",

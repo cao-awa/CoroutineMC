@@ -207,6 +207,40 @@ object TickScheduler {
     private val foreignUpdaterEntries = AtomicLong(0)
 
     /**
+     * Per-tick movement trace for worker-side primed TNT, first three ticks
+     * of each entity (see PrimedTntMixin): the worker-side TNT detonates at
+     * its spawn height inside the lava while vanilla's falls to the working
+     * spot — this trace shows what tick()/move() actually do per step, with
+     * the entity's own position in BOTH views (overlay-injected
+     * Level.getBlockState and the raw chunk read collision consumes).
+     */
+    @JvmStatic
+    fun notePrimedTntTrace(
+        fuse: Int,
+        tickCount: Int,
+        head: Boolean,
+        x: Double,
+        y: Double,
+        z: Double,
+        dx: Double,
+        dy: Double,
+        dz: Double,
+        onGround: Boolean,
+        verticalCollision: Boolean,
+        levelView: BlockState?,
+        rawView: BlockState?
+    ) {
+        LOGGER.warn(
+            "TNT trace {} fuse={} tick={} pos=({}, {}, {}) delta=({}, {}, {}) onGround={} vCollide={} levelView={} rawView={}",
+            if (head) "[head]" else "[tail]",
+            fuse, tickCount,
+            String.format("%.3f", x), String.format("%.3f", y), String.format("%.3f", z),
+            String.format("%.3f", dx), String.format("%.3f", dy), String.format("%.3f", dz),
+            onGround, verticalCollision, levelView, rawView
+        )
+    }
+
+    /**
      * Rate-limited explosion diagnostics (see ServerExplosionMixin), logged
      * from BOTH the worker and the main thread: the reported "TNT on workers
      * breaks no blocks" has the TNT detonating inside a lava source on the
