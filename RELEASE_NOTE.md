@@ -1,4 +1,4 @@
-# CoroutineMC 1.0.0
+# CoroutineMC 1.0.0-rc2
 
 CoroutineMC: a Fabric (Kotlin) optimization mod that ticks server-side entities and block
 entities in coroutine groups, preserving vanilla mechanics while using every CPU core.
