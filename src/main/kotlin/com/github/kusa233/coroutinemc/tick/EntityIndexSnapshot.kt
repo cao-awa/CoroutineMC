@@ -40,13 +40,29 @@ import java.util.stream.LongStream
  */
 class EntityIndexSnapshot private constructor(
     private val sections: Long2ObjectRBTreeMap<SectionEntry>,
-    private val columns: Long2ObjectRBTreeMap<Long2ObjectRBTreeMap<SectionEntry>>
+    private val columns: Long2ObjectRBTreeMap<Long2ObjectRBTreeMap<SectionEntry>>,
+    /** AABB covering every chunk of the capture ring; queries outside it fall back to vanilla. */
+    val ringBounds: AABB?
 ) {
     private class SectionEntry(
         val bounds: AABB,
         val section: EntitySection<Entity>,
         val entities: List<Entity>
     )
+
+    /**
+     * A box fully inside the ring is served from the snapshot; anything that
+     * pokes out would silently miss entities in the un-copied sections —
+     * structure checks and cross-chunk searches would get a wrong answer
+     * with no error and no log. The caller must fall back to vanilla (one
+     * hop to the main thread) instead.
+     */
+    fun isBoxFullyInsideRing(box: AABB): Boolean {
+        val ring = ringBounds ?: return false
+        return box.minX >= ring.minX && box.maxX <= ring.maxX &&
+            box.minY >= ring.minY && box.maxY <= ring.maxY &&
+            box.minZ >= ring.minZ && box.maxZ <= ring.maxZ
+    }
 
     /** Visits only chunk columns overlapped by the query, in section-key order. */
     private inline fun forEachIntersecting(box: AABB, visitor: (SectionEntry) -> Boolean): Boolean {
@@ -122,7 +138,7 @@ class EntityIndexSnapshot private constructor(
     companion object {
         /** The empty snapshot: valid to serve, answers nothing. */
         @JvmField
-        val EMPTY = EntityIndexSnapshot(Long2ObjectRBTreeMap(), Long2ObjectRBTreeMap())
+        val EMPTY = EntityIndexSnapshot(Long2ObjectRBTreeMap(), Long2ObjectRBTreeMap(), null)
 
         private fun boundsOf(packedSection: Long): AABB {
             val pos = SectionPos.of(packedSection)
@@ -133,11 +149,20 @@ class EntityIndexSnapshot private constructor(
         }
 
         /**
-         * ClassInstanceMultiMap buckets warmed during the last capture. A
+         * ClassInstanceMultiMap buckets warmed during the LAST capture. A
          * find(class) whose class is in this set never needs the lazy bucket
          * creation, so the read can run without the fallback lock (see
          * ClassInstanceMultiMapMixin). Classes NOT in the set take the
          * synchronized slow path — correct, just rarer.
+         *
+         * The set is cleared at the START of every capture and repopulated
+         * from THIS capture's entities only. A class may never survive from
+         * an earlier phase: once its last entity leaves the world the new
+         * capture warms no bucket for it, and a stale entry would send
+         * worker find() down the lock-free path straight into vanilla's
+         * computeIfAbsent-style lazy put — the exact unguarded write this
+         * warm-up exists to prevent. The invariant is: class in set ⇔ every
+         * section of THIS snapshot has a real warmed bucket for it.
          */
         private val warmedClasses = ConcurrentHashMap.newKeySet<Class<*>>()
 
@@ -199,12 +224,28 @@ class EntityIndexSnapshot private constructor(
          * EntitySection exposes no change signal, so a versioned reuse cannot
          * be proven correct and is deliberately not attempted.
          */
-        fun capture(storage: EntitySectionStorage<Entity>, allowedChunks: LongSet): EntityIndexSnapshot? {
+        fun capture(storage: EntitySectionStorage<Entity>, allowedChunks: LongSet): EntityIndexSnapshot {
+            // Lifecycle reset FIRST, before any warm-up: a class surviving
+            // from an earlier phase (its entity since removed) would make
+            // worker find() take the lock-free path with no warmed bucket —
+            // straight into vanilla's lazy map put. The set must only ever
+            // describe THIS capture.
+            warmedClasses.clear()
             val sections = Long2ObjectRBTreeMap<SectionEntry>()
             val columns = Long2ObjectRBTreeMap<Long2ObjectRBTreeMap<SectionEntry>>()
             val entityClasses = HashSet<Class<*>>()
+            var minChunkX = Int.MAX_VALUE
+            var maxChunkX = Int.MIN_VALUE
+            var minChunkZ = Int.MAX_VALUE
+            var maxChunkZ = Int.MIN_VALUE
             for (chunkKey in storage.allChunksWithExistingSections) {
                 if (!allowedChunks.contains(chunkKey)) continue
+                val chunkX = ChunkPos.getX(chunkKey)
+                val chunkZ = ChunkPos.getZ(chunkKey)
+                if (chunkX < minChunkX) minChunkX = chunkX
+                if (chunkX > maxChunkX) maxChunkX = chunkX
+                if (chunkZ < minChunkZ) minChunkZ = chunkZ
+                if (chunkZ > maxChunkZ) maxChunkZ = chunkZ
                 storage.getExistingSectionPositionsInChunk(chunkKey).forEach { packed ->
                     val live = storage.getSection(packed) ?: return@forEach
                     val entities = ArrayList<Entity>()
@@ -219,6 +260,20 @@ class EntityIndexSnapshot private constructor(
                 }
             }
             if (sections.isEmpty()) return EMPTY
+            // The ring AABB is the safety envelope for snapshot-served box
+            // queries: a box poking outside it would read only part of the
+            // entity set (sections beyond the ring were never copied), so the
+            // read mixin must fall back to vanilla for those — the ring is
+            // how it tells.
+            val heightAccessor = levelHeightAccessor(storage)
+            val ringBounds = AABB(
+                (minChunkX shl 4).toDouble(),
+                heightAccessor?.minY?.toDouble() ?: Double.NEGATIVE_INFINITY,
+                (minChunkZ shl 4).toDouble(),
+                ((maxChunkX + 1) shl 4).toDouble(),
+                heightAccessor?.maxY?.toDouble() ?: Double.POSITIVE_INFINITY,
+                ((maxChunkZ + 1) shl 4).toDouble()
+            )
             // Warm every section copy's find(class) buckets for every class
             // present in this snapshot (concrete classes + superclass chain),
             // then publish the set: find() for these classes is a pure read
@@ -247,7 +302,27 @@ class EntityIndexSnapshot private constructor(
                     warmedClasses.addAll(entityClasses)
                 }
             }
-            return EntityIndexSnapshot(sections, columns)
+            return EntityIndexSnapshot(sections, columns, ringBounds)
+        }
+
+        /**
+         * Vertical envelope of the snapshot's ring: entity sections only
+         * exist between the level's min and max build height, so any box
+         * inside those Y bounds and the ring's X/Z rectangle is fully served.
+         * Cached Field handle — reflection per capture would be waste on a
+         * hot path.
+         */
+        private val heightAccessorField by lazy {
+            try {
+                EntitySectionStorage::class.java.getDeclaredField("levelHeightAccessor").apply { isAccessible = true }
+            } catch (_: Throwable) { null }
+        }
+
+        private fun levelHeightAccessor(storage: EntitySectionStorage<Entity>): net.minecraft.world.level.LevelHeightAccessor? {
+            val field = heightAccessorField ?: return null
+            return try {
+                field.get(storage) as net.minecraft.world.level.LevelHeightAccessor
+            } catch (_: Throwable) { null }
         }
     }
 }
