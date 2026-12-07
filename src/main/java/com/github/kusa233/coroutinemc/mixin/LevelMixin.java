@@ -141,8 +141,25 @@ public abstract class LevelMixin {
         if (!TickScheduler.isInGroupedTick() || TickScheduler.isServerTickThread()) {
             return original.call(pos, state, flags, recursionDepth);
         }
+        // Vanilla returns false (and skips neighbour updates) when the new
+        // state equals the current one — callers branch on that value
+        // (villager farming, place blocks, /setblock). Lying "true" here
+        // sends every caller down the success path. The overlay read already
+        // unifies same-phase writes, so this comparison sees both earlier
+        // writes this phase and the underlying chunk snapshot.
+        if (state == ((Level) (Object) this).getBlockState(pos)) {
+            return false;
+        }
         TickScheduler.recordWorkerSetBlock(pos, state);
-        TickScheduler.deferMainThreadWork(() -> original.call(pos, state, flags, recursionDepth));
+        TickScheduler.deferMainThreadWork(() -> {
+            // The replay must tell the truth too: a false here means the real
+            // write failed (out-of-height, wrong chunk state) and vanilla
+            // silently dropped it — warn with both states so the mismatch is
+            // diagnosable instead of a silent lost write.
+            if (!original.call(pos, state, flags, recursionDepth)) {
+                TickScheduler.warnOverlayWriteLost(pos, state);
+            }
+        });
         return true;
     }
 
