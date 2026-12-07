@@ -1,5 +1,7 @@
 # CoroutineMC
 
+[English](README.md) | [中文](README_zh.md)
+
 CoroutineMC (CMC) primary is a Minecraft optimization mod, using Kotlin coroutine to paralleling tick the tickable, but
 misc optimizations for details, the 'coroutine' naming not means only coroutine.
 
