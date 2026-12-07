@@ -7,6 +7,7 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.TickingBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.material.FluidState;
 import net.minecraft.util.RandomSource;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -185,6 +186,31 @@ public abstract class LevelMixin {
             return;
         }
         BlockState overlay = TickScheduler.getWorkerOverlayBlockState(pos);
+        if (overlay != null) {
+            cir.setReturnValue(overlay);
+        }
+    }
+
+    /**
+     * Worker-side getFluidState must agree with the overlay-aware
+     * getBlockState, or the two readers see DIFFERENT worlds:
+     * calculateExplodedPositions samples block state AND fluid state per ray
+     * step and attenuates by max(block, fluid) explosion resistance. With
+     * deferred writes, a position destroyed by an earlier TNT in the SAME
+     * phase answers getBlockState as AIR (overlay) but getFluidState as its
+     * real-chunk water (the removal has not been drained yet) — resistance
+     * max(0, 100) kills every subsequent blast's rays in their tracks, which
+     * is exactly the "the water that protects the drops also protects the
+     * blocks" breakage in TNT stone generators. Serving the overlay's fluid
+     * here (AIR -> empty, water block -> water) restores vanilla's
+     * synchronous post-blast view.
+     */
+    @Inject(method = "getFluidState(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/material/FluidState;", at = @At("HEAD"), cancellable = true)
+    private void coroutinemc$overlayGetFluidState(BlockPos pos, CallbackInfoReturnable<FluidState> cir) {
+        if (!TickScheduler.isInGroupedTick() || TickScheduler.isServerTickThread()) {
+            return;
+        }
+        FluidState overlay = TickScheduler.getWorkerOverlayFluidState(pos);
         if (overlay != null) {
             cir.setReturnValue(overlay);
         }

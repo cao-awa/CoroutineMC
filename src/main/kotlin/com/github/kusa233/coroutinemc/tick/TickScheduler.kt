@@ -18,6 +18,7 @@ import net.minecraft.util.RandomSource
 import net.minecraft.world.level.ChunkPos
 import net.minecraft.world.level.block.state.BlockState
 import net.minecraft.world.level.chunk.LevelChunk
+import net.minecraft.world.level.material.FluidState
 import net.minecraft.world.level.material.Fluids
 import org.apache.logging.log4j.LogManager
 import java.io.File
@@ -273,6 +274,32 @@ object TickScheduler {
         // read itself goes through the chunk snapshot (read-only, safe).
         val fluid = overlayLevel?.getFluidState(pos) ?: Fluids.EMPTY.defaultFluidState()
         return fluid.createLegacyBlock()
+    }
+
+    /**
+     * Overlay answer for a worker getFluidState: null when the position was
+     * not written this phase (caller falls through to the chunk snapshot).
+     *
+     * MUST agree with [getWorkerOverlayBlockState]: the explosion ray walk
+     * (ServerExplosion.calculateExplodedPositions) attenuates by
+     * max(block, fluid) explosion resistance — answering overlay-AIR for
+     * the block while the real chunk still holds water would make every
+     * subsequent same-phase blast die in "watered air" (resistance 100),
+     * i.e. the stone-generator breakage where the drops-protecting water
+     * also protects the blocks. A plain setBlock defers the STATE, so its
+     * fluid follows the deferred state (AIR -> empty fluid, water block ->
+     * water); removeBlock preserves the real fluid, so the marker defers
+     * here.
+     */
+    @JvmStatic
+    fun getWorkerOverlayFluidState(pos: BlockPos): FluidState? {
+        if (!inGroupedTick) return null
+        if (currentServerLevel.get() != null) return null
+        val overlay = blockOverlay ?: return null
+        val value = overlay.get(pos.asLong()) ?: return null
+        if (value === BLOCK_REMOVED) return null // fluid preserved: vanilla answer
+        @Suppress("UNCHECKED_CAST")
+        return (value as BlockState).fluidState
     }
 
     /** The ServerLevel currently ticking on this thread (see ServerLevelMixin). */
