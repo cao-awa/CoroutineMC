@@ -94,12 +94,24 @@ object TickScheduler {
     @JvmField
     val LOCK = Any()
 
-    private val inGroupedTickFlag = AtomicBoolean(false)
+    /**
+     * Phase context, THREAD-SCOPED: true only on the server thread while it
+     * runs [runGrouped] and on each group's worker thread for the coroutine's
+     * lifetime. Deliberately NOT a global flag: on an integrated server the
+     * client render thread shares the JVM, and a wall-clock-true global makes
+     * every "worker branch" in our mixins match on the RENDER thread too —
+     * its ClientLevel.setBlock would be deferred into the server's drain
+     * queue and replayed later on the server thread, mutating client chunk
+     * maps under the renderer's feet (seen as "null key in entry: null=null"
+     * from SectionCopy's ImmutableMap.copyOf mid-iteration). The render
+     * thread never sets this, so it always takes every mixin's vanilla path.
+     */
+    private val inGroupedTickLocal = ThreadLocal.withInitial<Boolean> { false }
 
-    /** True while [runGrouped] executes tick work on worker threads. */
+    /** True while [runGrouped] executes tick work on this thread. */
     @JvmStatic
     val inGroupedTick: Boolean
-        get() = inGroupedTickFlag.get()
+        get() = inGroupedTickLocal.get()
 
     /**
      * Monotonic stamp, incremented once per grouped phase. Per-entity phase
@@ -113,7 +125,7 @@ object TickScheduler {
 
     /** Java-friendly alias of [inGroupedTick]. */
     @JvmStatic
-    fun isInGroupedTick(): Boolean = inGroupedTickFlag.get()
+    fun isInGroupedTick(): Boolean = inGroupedTickLocal.get()
 
     /** True on the server thread inside ServerLevel.tick (see ServerLevelMixin). */
     @JvmStatic
@@ -141,13 +153,14 @@ object TickScheduler {
     private val drainFailure = AtomicReference<Throwable?>()
 
     private fun drainDeferredMainThreadWork() {
-        // Drain window flag: CollectingNeighborUpdaterMixin serializes the
-        // neighbor-update queue against this window too (see the why there —
-        // a late worker or pumped task interleaving with the replays corrupts
-        // the updater's ArrayDeque). The replays themselves are serial, so the
-        // extra monitor is uncontended and near-free.
+        // Drain window flag, THREAD-SCOPED (server thread only): the neighbor
+        // updater is serialized against this window (see CollectingNeighborUp-
+        // dateMixin). ThreadLocal — not global — so the integrated server's
+        // render thread never matches the window and never trips the
+        // foreign-entry warn or needlessly locks the client level's own
+        // updater instance.
         foreignUpdaterEntries.set(0)
-        drainingMainThreadWork.set(true)
+        drainingMainThreadWorkLocal.set(true)
         try {
             while (true) {
                 val work = deferredMainThreadWork.poll() ?: break
@@ -159,15 +172,15 @@ object TickScheduler {
                 }
             }
         } finally {
-            drainingMainThreadWork.set(false)
+            drainingMainThreadWorkLocal.set(false)
         }
     }
 
     /** True while deferred setBlock replays run on the server thread (drain window). */
-    private val drainingMainThreadWork = AtomicBoolean(false)
+    private val drainingMainThreadWorkLocal = ThreadLocal.withInitial<Boolean> { false }
 
     @JvmStatic
-    fun isDrainingMainThreadWork(): Boolean = drainingMainThreadWork.get()
+    fun isDrainingMainThreadWork(): Boolean = drainingMainThreadWorkLocal.get()
 
     /**
      * A non-server thread entered the neighbor updater during the drain
@@ -248,7 +261,7 @@ object TickScheduler {
      */
     @JvmStatic
     fun getWorkerOverlayBlockState(pos: BlockPos): BlockState? {
-        if (!inGroupedTickFlag.get()) return null
+        if (!inGroupedTick) return null
         if (currentServerLevel.get() != null) return null
         val overlay = blockOverlay ?: return null
         val value = overlay.get(pos.asLong()) ?: return null
@@ -358,7 +371,7 @@ object TickScheduler {
      */
     @JvmStatic
     fun getWorkerRandom(): RandomSource? {
-        if (!inGroupedTickFlag.get()) return null
+        if (!inGroupedTick) return null
         if (currentServerLevel.get() != null) return null
         val seed = workerPhaseSeed.get() ?: return null
         var state = workerRandomState.get()
@@ -382,20 +395,22 @@ object TickScheduler {
      */
     @JvmStatic
     fun getWorkerChunk(packed: Long): LevelChunk? {
-        if (!inGroupedTickFlag.get()) return null
+        if (!inGroupedTick) return null
         if (currentServerLevel.get() != null) return null
         return workerChunks?.get(packed)
     }
 
     /**
-     * True when called from a tick worker (not the server thread, the client,
-     * or outside a grouped tick). Out-of-snapshot chunk lookups from workers
-     * still follow the vanilla hop path — answering "not loaded" would feed
-     * structural checks silently wrong values.
+     * True when called from a tick worker (not the server thread, the client
+     * render thread, or outside a grouped tick — the phase flag is
+     * thread-scoped, so the render thread never matches). Out-of-snapshot
+     * chunk lookups from workers still follow the vanilla hop path —
+     * answering "not loaded" would feed structural checks silently wrong
+     * values.
      */
     @JvmStatic
     fun isWorkerTickThread(): Boolean =
-        inGroupedTickFlag.get() && currentServerLevel.get() == null
+        inGroupedTick && currentServerLevel.get() == null
 
     /**
      * Per-phase entity index snapshot (null outside a grouped tick); served
@@ -406,7 +421,7 @@ object TickScheduler {
      */
     @JvmStatic
     fun getEntityIndexSnapshot(): EntityIndexSnapshot? {
-        if (!inGroupedTickFlag.get()) return null
+        if (!inGroupedTick) return null
         return entityIndexSnapshot
     }
 
@@ -669,13 +684,21 @@ object TickScheduler {
         drainFailure.set(null)
         val phaseStartNanos = System.nanoTime()
         val watchDogFired = AtomicBoolean(false)
-        // Save/restore instead of set(false): the flag is global and nested
-        // phases must not clear an outer one.
-        val previousInGroupedTick = inGroupedTickFlag.get()
-        inGroupedTickFlag.set(true)
+        // Phase context is THREAD-SCOPED: the server thread sets its own flag
+        // here, each group coroutine sets its worker's flag at launch. The
+        // integrated server's render thread never sets it, so every mixin's
+        // "worker branch" stays unreachable from the client (that leak is
+        // what corrupted client chunk maps mid-iteration — see the flag's
+        // KDoc). Save/restore so nested phases cannot clear an outer one.
+        val previousInGroupedTick = inGroupedTickLocal.get()
+        inGroupedTickLocal.set(true)
         try {
             groups.forEachIndexed { groupIndex, group ->
                 scope.launch {
+                    // This worker owns its phase context until its coroutine
+                    // ends — including after a watchdog timeout, which keeps
+                    // late workers on the deferred protocol all by itself.
+                    inGroupedTickLocal.set(true)
                     // Deterministic per-(phase, group) random seed (see
                     // getWorkerRandom): same world state replays the same
                     // rolls regardless of which OS thread runs the group.
@@ -697,6 +720,7 @@ object TickScheduler {
                         }
                     } finally {
                         workerPhaseSeed.set(null)
+                        inGroupedTickLocal.set(false)
                         done.incrementAndGet()
                     }
                 }
@@ -747,26 +771,22 @@ object TickScheduler {
             entityIndexSnapshot = null
             overlayLevel = null
             scope.cancel()
+            // Restore the SERVER THREAD's own phase context in BOTH paths:
+            // with the flag thread-scoped, late workers keep their own values
+            // until their coroutines end, so the timeout path no longer needs
+            // to poison this thread's flag to keep them on the deferred
+            // protocol.
+            inGroupedTickLocal.set(previousInGroupedTick)
             if (watchDogFired.get()) {
                 // Timeout path: workers may STILL be running (tick.accept has
                 // no suspension points, so scope.cancel() cannot stop them).
-                // The in-grouped flag deliberately STAYS TRUE here: restoring
-                // it would flip every late worker's setBlock to the direct
-                // path — real chunk writes and full neighbor cascades on
-                // worker threads while the main thread unwinds the crashing
-                // tick, interleaving on the updater's unsynchronized queue.
-                // Keeping the workers on the deferred protocol costs nothing
-                // (the tick is already failing) and leaves the world untouched
-                // behind the crash report.
+                // Do NOT drain — the replays would race the still-ticking
+                // workers on the same world structures. Drop the phase-local
+                // scratch instead and let the thrown timeout fail the tick.
                 blockOverlay?.clear()
                 blockOverlay = null
                 deferredMainThreadWork.clear()
             } else {
-                // Normal path: restore the flag BEFORE the drain so the
-                // drain's replays take every mixin's vanilla path, and the
-                // neighbor-updater serialization switches to the drain
-                // window flag instead.
-                inGroupedTickFlag.set(previousInGroupedTick)
                 // Overlay lifecycle = one phase. Clear it before the drain
                 // so the drain's chunk writes are the single source of truth
                 // again for subsequent phases' reads.
