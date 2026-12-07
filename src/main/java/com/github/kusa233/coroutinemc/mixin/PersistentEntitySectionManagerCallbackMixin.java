@@ -29,7 +29,7 @@ public abstract class PersistentEntitySectionManagerCallbackMixin {
             original.call();
             return;
         }
-        TickScheduler.deferEntityIndexMutation(original::call);
+        TickScheduler.deferMainThreadWork(original::call);
     }
 
     @WrapMethod(method = "onRemove(Lnet/minecraft/world/entity/Entity$RemovalReason;)V")
@@ -38,6 +38,6 @@ public abstract class PersistentEntitySectionManagerCallbackMixin {
             original.call(reason);
             return;
         }
-        TickScheduler.deferEntityIndexMutation(() -> original.call(reason));
+        TickScheduler.deferMainThreadWork(() -> original.call(reason));
     }
 }

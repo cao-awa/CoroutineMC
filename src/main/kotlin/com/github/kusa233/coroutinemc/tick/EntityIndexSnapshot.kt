@@ -12,25 +12,31 @@ import net.minecraft.world.level.entity.EntitySection
 import net.minecraft.world.level.entity.EntitySectionStorage
 import net.minecraft.world.level.entity.EntityTypeTest
 import net.minecraft.world.phys.AABB
+import java.lang.invoke.MethodHandle
+import java.lang.invoke.MethodHandles
+import java.util.concurrent.ConcurrentHashMap
 import java.util.stream.LongStream
 
 /**
- * Immutable per-tick copy of the level's entity spatial index.
+ * Immutable per-phase copy of the level's entity spatial index.
  *
  * Every read of the live [EntitySectionStorage] from a tick worker would have
  * to take a lock (vanilla's fastutil trees are not thread-safe), and those
  * locks turned out to be the parallel entity phase's dominant cost. Instead
- * the index is copied once per tick on the server thread (shared by the
- * entity and block entity phases, see SharedTickSnapshot) into real
+ * the index is copied once per phase on the server thread into real
  * [EntitySection] instances with copied entity lists; workers read this
  * snapshot without any synchronization, while entity moves/removals during
  * the tick are deferred to the phase-end drain.
  *
  * Sections are additionally indexed by chunk column — the same organization
  * vanilla uses — so a query visits only the columns overlapped by its AABB
- * instead of scanning every loaded section. Reads within a tick therefore
- * see the tick-start positions: the same one-tick-stale semantics the
- * count-based grouping already implies for cross-group interactions.
+ * instead of scanning every loaded section. Reads within a phase therefore
+ * see the phase-start positions: the same one-tick-stale semantics the
+ * grouping already implies for cross-group interactions.
+ *
+ * This class never "has no snapshot": an empty index is a real [EMPTY]
+ * object, so the read mixin never falls back to the non-thread-safe vanilla
+ * path while a grouped tick is in progress.
  */
 class EntityIndexSnapshot private constructor(
     private val sections: Long2ObjectRBTreeMap<SectionEntry>,
@@ -72,20 +78,23 @@ class EntityIndexSnapshot private constructor(
     fun <U : Entity> getEntities(type: EntityTypeTest<Entity, U>, box: AABB, consumer: AbortableIterationConsumer<in U>) {
         forEachIntersecting(box) { entry ->
             for (entity in entry.entities) {
+                // AABB first, cast second: the bounds check is cheap and skips
+                // the tryCast for the vast majority of candidates.
+                if (!entity.boundingBox.intersects(box)) continue
                 val cast = type.tryCast(entity) ?: continue
-                if (entity.boundingBox.intersects(box) && consumer.accept(cast).shouldAbort()) return@forEachIntersecting false
+                if (consumer.accept(cast).shouldAbort()) return@forEachIntersecting false
             }
             true
         }
     }
 
     fun forEachAccessibleNonEmptySection(box: AABB, consumer: AbortableIterationConsumer<EntitySection<Entity>>): Continuation {
-        forEachIntersecting(box) { entry ->
+        val completed = forEachIntersecting(box) { entry ->
             val section = entry.section
             if (section.isEmpty || !section.status.isAccessible) return@forEachIntersecting true
             !consumer.accept(section).shouldAbort()
         }
-        return Continuation.CONTINUE
+        return if (completed) Continuation.CONTINUE else Continuation.ABORT
     }
 
     fun getSection(packed: Long): EntitySection<Entity>? = sections.get(packed)?.section
@@ -111,6 +120,10 @@ class EntityIndexSnapshot private constructor(
     fun count(): Int = sections.values.sumOf { it.section.size() }
 
     companion object {
+        /** The empty snapshot: valid to serve, answers nothing. */
+        @JvmField
+        val EMPTY = EntityIndexSnapshot(Long2ObjectRBTreeMap(), Long2ObjectRBTreeMap())
+
         private fun boundsOf(packedSection: Long): AABB {
             val pos = SectionPos.of(packedSection)
             val minX = pos.minBlockX().toDouble()
@@ -119,9 +132,19 @@ class EntityIndexSnapshot private constructor(
             return AABB(minX, minY, minZ, minX + 16.0, minY + 16.0, minZ + 16.0)
         }
 
-        private fun chunkKeyOf(packedSection: Long): Long =
-            ChunkPos.pack(SectionPos.x(packedSection) shr 4, SectionPos.z(packedSection) shr 4)
+        /**
+         * ClassInstanceMultiMap buckets warmed during the last capture. A
+         * find(class) whose class is in this set never needs the lazy bucket
+         * creation, so the read can run without the fallback lock (see
+         * ClassInstanceMultiMapMixin). Classes NOT in the set take the
+         * synchronized slow path — correct, just rarer.
+         */
+        private val warmedClasses = ConcurrentHashMap.newKeySet<Class<*>>()
 
+        @JvmStatic
+        fun isWarmedClass(type: Class<*>): Boolean = warmedClasses.contains(type)
+
+        /** Lithium's entity-class-group buckets, pre-warmed per section copy. */
         private val lithiumWarmer by lazy {
             try {
                 val field = EntitySection::class.java.getDeclaredField("storage").apply { isAccessible = true }
@@ -129,21 +152,57 @@ class EntityIndexSnapshot private constructor(
                 val values = method?.parameterTypes?.get(0)?.enumConstants
                 if (method != null && values != null) {
                     @Suppress("UNCHECKED_CAST")
-                    Warmer(field, method, values as Array<Any?>)
+                    Warmer(field, MethodHandles.lookup().unreflect(method), values as Array<Any?>)
                 } else null
             } catch (_: Throwable) { null }
         }
 
-        private class Warmer(private val field: java.lang.reflect.Field, private val method: java.lang.reflect.Method, private val groups: Array<Any?>) {
+        private class Warmer(
+            private val field: java.lang.reflect.Field,
+            private val getAll: MethodHandle,
+            private val groups: Array<Any?>
+        ) {
             fun warm(section: EntitySection<Entity>) {
                 val storage = field.get(section) ?: return
-                for (group in groups) try { method.invoke(storage, group) } catch (_: Throwable) { return }
+                for (group in groups) try { getAll.invoke(storage, group) } catch (_: Throwable) { return }
             }
         }
 
+        /** EntitySection.storage (ClassInstanceMultiMap) field handle. */
+        private val storageField by lazy {
+            try {
+                EntitySection::class.java.getDeclaredField("storage").apply { isAccessible = true }
+            } catch (_: Throwable) { null }
+        }
+
+        /** ClassInstanceMultiMap.find(Class) handle for bucket warming. */
+        private val findHandle by lazy {
+            try {
+                storageField?.type?.methods
+                    ?.firstOrNull { it.name == "find" && it.parameterCount == 1 && it.parameterTypes[0] == Class::class.java }
+                    ?.let { MethodHandles.lookup().unreflect(it) }
+            } catch (_: Throwable) { null }
+        }
+
+        /**
+         * Copies the live index on the server thread, before workers start.
+         * Only sections whose chunk lies inside [allowedChunks] (the chunk
+         * snapshot ring) are copied: an out-of-ring entity reached through a
+         * push query would make the worker fetch a chunk outside the ring,
+         * which during login streaming forces mid-phase chunk generation on
+         * the barrier pump — concurrent section writes that tear the palette
+         * containers under worker reads.
+         *
+         * Always returns a snapshot object (EMPTY when nothing intersects the
+         * ring) so grouped reads never fall back to the live, non-thread-safe
+         * vanilla path. Section copies are rebuilt from scratch every phase —
+         * EntitySection exposes no change signal, so a versioned reuse cannot
+         * be proven correct and is deliberately not attempted.
+         */
         fun capture(storage: EntitySectionStorage<Entity>, allowedChunks: LongSet): EntityIndexSnapshot? {
             val sections = Long2ObjectRBTreeMap<SectionEntry>()
             val columns = Long2ObjectRBTreeMap<Long2ObjectRBTreeMap<SectionEntry>>()
+            val entityClasses = HashSet<Class<*>>()
             for (chunkKey in storage.allChunksWithExistingSections) {
                 if (!allowedChunks.contains(chunkKey)) continue
                 storage.getExistingSectionPositionsInChunk(chunkKey).forEach { packed ->
@@ -159,7 +218,36 @@ class EntityIndexSnapshot private constructor(
                     column.put(packed, entry)
                 }
             }
-            return if (sections.isEmpty()) null else EntityIndexSnapshot(sections, columns)
+            if (sections.isEmpty()) return EMPTY
+            // Warm every section copy's find(class) buckets for every class
+            // present in this snapshot (concrete classes + superclass chain),
+            // then publish the set: find() for these classes is a pure read
+            // on the worker side.
+            for (entity in sections.values.asSequence().flatMap { it.entities.asSequence() }) {
+                var type: Class<*>? = entity.javaClass
+                while (type != null) {
+                    entityClasses.add(type)
+                    type = type.superclass
+                }
+            }
+            if (entityClasses.isNotEmpty()) {
+                val storageFieldHandle = storageField
+                val find = findHandle
+                if (storageFieldHandle != null && find != null) {
+                    for (entry in sections.values) {
+                        val storage = storageFieldHandle.get(entry.section) ?: continue
+                        for (type in entityClasses) {
+                            try {
+                                find.invoke(storage, type)
+                            } catch (_: Throwable) {
+                                // Skip classes this multimap rejects.
+                            }
+                        }
+                    }
+                    warmedClasses.addAll(entityClasses)
+                }
+            }
+            return EntityIndexSnapshot(sections, columns)
         }
     }
 }

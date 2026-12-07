@@ -3,5 +3,6 @@
   "coroutine_type": "default",
   "group_count": 0,
   "async_entities": true,
-  "async_block_entities": true
+  "async_block_entities": false,
+  "atomic_chunk_tick": true
 }

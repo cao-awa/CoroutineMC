@@ -111,6 +111,14 @@ object CoroutineMCCommand {
             },
             false
         )
+        source.sendSuccess(
+            {
+                Component.literal(
+                    "CoroutineMC: entity ticks dropped by sort races so far: ${TickScheduler.sortRaceCount}"
+                )
+            },
+            false
+        )
         return 1
     }
 }

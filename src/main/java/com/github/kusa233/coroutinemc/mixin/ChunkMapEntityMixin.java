@@ -24,7 +24,7 @@ public abstract class ChunkMapEntityMixin {
             original.call(entity);
             return;
         }
-        TickScheduler.deferEntityIndexMutation(() -> original.call(entity));
+        TickScheduler.deferMainThreadWork(() -> original.call(entity));
     }
 
     @WrapMethod(method = "removeEntity(Lnet/minecraft/world/entity/Entity;)V")
@@ -33,6 +33,6 @@ public abstract class ChunkMapEntityMixin {
             original.call(entity);
             return;
         }
-        TickScheduler.deferEntityIndexMutation(() -> original.call(entity));
+        TickScheduler.deferMainThreadWork(() -> original.call(entity));
     }
 }

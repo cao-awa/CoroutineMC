@@ -47,11 +47,12 @@ public abstract class ServerChunkCacheMixin {
         LevelChunk chunk = TickScheduler.getWorkerChunk(ChunkPos.pack(x, z));
         if (chunk != null) {
             cir.setReturnValue(chunk);
-            return;
         }
-        if (!required && TickScheduler.isWorkerTickThread()) {
-            cir.setReturnValue(null);
-        }
+        // Out-of-snapshot lookups (rare: queries beyond the ±4 ring) follow
+        // the vanilla hop path — answering "not loaded" would feed structural
+        // checks and cross-chunk logic silently wrong values. The barrier
+        // pump serves the hop; the settle window keeps phases disengaged
+        // while login streaming would make hops hit chunk generation.
     }
 
     @Inject(method = "getChunkNow(II)Lnet/minecraft/world/level/chunk/LevelChunk;", at = @At("HEAD"), cancellable = true)

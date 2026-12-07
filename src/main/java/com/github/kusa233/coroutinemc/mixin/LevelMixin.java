@@ -28,9 +28,9 @@ import java.util.List;
  *
  * The vanilla loop is replicated exactly (pending-ticker flush, runsNormally
  * gate, iterator removal, shouldTickBlocksAt check) with one difference: the
- * surviving tickers are split into count-balanced coroutine groups and ticked
- * concurrently, the server thread joining all groups before the phase ends.
- * Client levels keep the vanilla loop.
+ * surviving tickers are split into cost-balanced coroutine groups (chunks are
+ * atomic work units) and ticked concurrently, the server thread joining all
+ * groups before the phase ends. Client levels keep the vanilla loop.
  */
 @Mixin(Level.class)
 public abstract class LevelMixin {
@@ -129,17 +129,20 @@ public abstract class LevelMixin {
     /**
      * Chunk writes are main-thread-only (C2ME even throws "Async chunk
      * modification" on workers). Block changes triggered by worker entity
-     * ticks (villagers farming, sheep eating grass) are deferred to the end
-     * of the phase, where the drain runs them on the server thread in call
-     * order. Same-phase readers see the previous state for the rest of the
-     * phase — one phase of extra latency, otherwise vanilla semantics.
+     * ticks (villagers farming, sheep eating grass) go through the phase-local
+     * overlay FIRST — so every same-phase reader (getBlockState below) sees
+     * the new state immediately — and are replayed onto the real chunks by
+     * the phase-end drain on the server thread, in call order. Readers see
+     * phase-consistent overlay state until the drain commits it: not vanilla
+     * write-through, but no silent lost updates either.
      */
     @WrapMethod(method = "setBlock(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;II)Z")
     private boolean coroutinemc$deferredSetBlock(BlockPos pos, BlockState state, int flags, int recursionDepth, Operation<Boolean> original) {
         if (!TickScheduler.isInGroupedTick() || TickScheduler.isServerTickThread()) {
             return original.call(pos, state, flags, recursionDepth);
         }
-        TickScheduler.deferEntityIndexMutation(() -> original.call(pos, state, flags, recursionDepth));
+        TickScheduler.recordWorkerSetBlock(pos, state);
+        TickScheduler.deferMainThreadWork(() -> original.call(pos, state, flags, recursionDepth));
         return true;
     }
 
@@ -148,8 +151,26 @@ public abstract class LevelMixin {
         if (!TickScheduler.isInGroupedTick() || TickScheduler.isServerTickThread()) {
             return original.call(pos, includeFluids);
         }
-        TickScheduler.deferEntityIndexMutation(() -> original.call(pos, includeFluids));
+        TickScheduler.recordWorkerRemoveBlock(pos);
+        TickScheduler.deferMainThreadWork(() -> original.call(pos, includeFluids));
         return true;
+    }
+
+    /**
+     * Worker-side getBlockState prefers the phase-local block overlay (the
+     * writes deferred above) over the chunk snapshot, so a write made by one
+     * worker is visible to every same-phase reader — the overlay is the
+     * phase's linear view of pending block writes.
+     */
+    @Inject(method = "getBlockState(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;", at = @At("HEAD"), cancellable = true)
+    private void coroutinemc$overlayGetBlockState(BlockPos pos, CallbackInfoReturnable<BlockState> cir) {
+        if (!TickScheduler.isInGroupedTick() || TickScheduler.isServerTickThread()) {
+            return;
+        }
+        BlockState overlay = TickScheduler.getWorkerOverlayBlockState(pos);
+        if (overlay != null) {
+            cir.setReturnValue(overlay);
+        }
     }
 
     /**
@@ -164,6 +185,6 @@ public abstract class LevelMixin {
             original.call(pos);
             return;
         }
-        TickScheduler.deferEntityIndexMutation(() -> original.call(pos));
+        TickScheduler.deferMainThreadWork(() -> original.call(pos));
     }
 }

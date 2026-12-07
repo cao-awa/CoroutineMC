@@ -4,7 +4,9 @@
   "version": "${version}",
   "name": "CoroutineMC",
   "description": "A Minecraft optimization mod using coroutine",
-  "authors": [],
+  "authors": [
+    "cao-awa"
+  ],
   "contact": {},
   "license": "GPL-3.0",
   "icon": "assets/coroutinemc/icon.png",

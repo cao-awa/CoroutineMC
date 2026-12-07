@@ -16,18 +16,42 @@ import java.io.File
  */
 class CoroutineConfig(
     val type: CoroutineType,
-    /** Number of coroutine groups per tick phase; 0 is auto (2x the CPU cores, at least 2). */
+    /**
+     * Number of coroutine groups per tick phase; 0 = auto (= twice the CPU
+     * cores, at least 2). Note the parallel phases only engage with
+     * [CoroutineType.DEFAULT]; "main" is always single-threaded.
+     */
     val groupCount: Int,
     /** Master switch; when false every tick phase runs on the vanilla single-threaded path. */
     var enabled: Boolean,
     var asyncEntities: Boolean,
-    var asyncBlockEntities: Boolean
+    /**
+     * Block entity ticking through coroutine groups. DEFAULT OFF: grouping is
+     * per chunk, but block entities routinely share mutable state ACROSS
+     * chunks (Create/Mekanism/AE2 networks, hoppers feeding inventories) which
+     * nothing in this mod protects. Vanilla-only servers may experiment with
+     * `true` at their own risk — the /coroutinemc command toggles it at
+     * runtime.
+     */
+    var asyncBlockEntities: Boolean,
+    /**
+     * Chunk-atomic grouping (default, recommended): every entity of a chunk
+     * ticks in one group, keeping vanilla order for same-chunk interactions
+     * (pushes, breeding, inventories). A dense chunk becomes one oversized
+     * group — serialized like vanilla, less parallel.
+     *
+     * `false` splits dense chunks across groups (count-balanced): every
+     * worker stays busy, but entities in the SAME chunk then tick
+     * concurrently — their interaction order is no longer vanilla, and a
+     * worker can observe a neighbour's half-updated state mid-tick. Only
+     * choose this for farms where throughput matters more than intra-chunk
+     * ordering.
+     */
+    var atomicChunkTick: Boolean
 ) {
     fun typeKey(): String = when (type) {
         CoroutineType.MAIN -> "main"
         CoroutineType.DEFAULT -> "default"
-        CoroutineType.IO -> "io"
-        CoroutineType.UNCONFINED -> "unconfined"
     }
 
     fun toJson(): JsonObject {
@@ -37,6 +61,7 @@ class CoroutineConfig(
         obj.addProperty("group_count", groupCount)
         obj.addProperty("async_entities", asyncEntities)
         obj.addProperty("async_block_entities", asyncBlockEntities)
+        obj.addProperty("atomic_chunk_tick", atomicChunkTick)
         return obj
     }
 
@@ -65,13 +90,21 @@ class CoroutineConfig(
         }
 
         private fun parse(root: JsonObject): CoroutineConfig {
-            val type = when (root.optString("coroutine_type", "default")) {
+            val typeKey = root.optString("coroutine_type", "default")
+            val type = when (typeKey) {
                 "main" -> CoroutineType.MAIN
                 "default" -> CoroutineType.DEFAULT
-                "io" -> CoroutineType.IO
-                "unconfined" -> CoroutineType.UNCONFINED
+                // Removed dispatchers, kept as recognized-but-rejected so old
+                // configs fail loudly with the reason instead of a generic
+                // parse error: "io" oversubscribed the CPU pool and
+                // "unconfined" silently ran groups inline on the server
+                // thread (the group body has no suspension points), which
+                // degraded the whole mod to vanilla-serial.
+                "io", "unconfined" -> throw IllegalArgumentException(
+                    "coroutine_type '$typeKey' was removed; use 'default' (parallel) or 'main' (vanilla-serial)"
+                )
                 else -> throw IllegalArgumentException(
-                    "Unexpected coroutine type: '${root.optString("coroutine_type", "")}'"
+                    "Unexpected coroutine type: '$typeKey'"
                 )
             }
             return CoroutineConfig(
@@ -80,7 +113,8 @@ class CoroutineConfig(
                 root.optBool("enabled", true),
                 // async_* keys, falling back to the old tick_* keys if present.
                 root.optBool("async_entities", root.optBool("tick_entities", true)),
-                root.optBool("async_block_entities", root.optBool("tick_block_entities", true))
+                root.optBool("async_block_entities", root.optBool("tick_block_entities", false)),
+                root.optBool("atomic_chunk_tick", true)
             )
         }
 

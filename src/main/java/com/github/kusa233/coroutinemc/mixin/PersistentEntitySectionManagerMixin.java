@@ -24,7 +24,7 @@ public abstract class PersistentEntitySectionManagerMixin {
         if (!TickScheduler.isInGroupedTick()) {
             return original.call(entity);
         }
-        TickScheduler.deferEntityIndexMutation(() -> original.call(entity));
+        TickScheduler.deferMainThreadWork(() -> original.call(entity));
         return true; // optimistically accepted; drained after the groups join
     }
 
@@ -34,6 +34,6 @@ public abstract class PersistentEntitySectionManagerMixin {
             original.call(pos, visibility);
             return;
         }
-        TickScheduler.deferEntityIndexMutation(() -> original.call(pos, visibility));
+        TickScheduler.deferMainThreadWork(() -> original.call(pos, visibility));
     }
 }
