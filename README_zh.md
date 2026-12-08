@@ -6,7 +6,7 @@ CoroutineMC（CMC）首先是一个 Minecraft 优化模组，使用 Kotlin 协�
 包含各种细节优化，'coroutine' 这个命名不代表只用了协程。
 
 CMC 主要收集并按 chunk 分组实体与方块实体，然后由调度器用 Kotlin 协程进行 tick 实现并行。部分思路
-参考了 Folia 和 Leave。
+参考了 Folia 和 Leaves。
 
 CMC 也做缓存等其他优化。
 
