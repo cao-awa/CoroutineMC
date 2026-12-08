@@ -19,7 +19,7 @@ CMC 兼容 [Lithium](https://github.com/caffeinemc/lithium-fabric)
 
 ### 实体 tick
 
-实体挤在 3x3 的空间内，运行于 Intel Ultra 5 125H CPU。
+实体挤在 3x3 的空间内，运行于 Intel Ultra 5 125H CPU，仅实体刻计数（非服务端总时间）。
 
 | 类型/数量 | 450                    | 780                        |
 |-------|------------------------|----------------------------|

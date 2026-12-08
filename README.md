@@ -19,7 +19,7 @@ and [C2ME](https://github.com/RelativityMC/C2ME-fabric), recommend use the newes
 
 ### Entities tick
 
-Entities cramming in a 3x3 space, running on Intel Ultra 5 125H CPU.
+Entities cramming in a 3x3 space, running on Intel Ultra 5 125H CPU, only entities tick time (not server total time).
 
 | Type/Count | 450                         | 780                             |
 |------------|-----------------------------|---------------------------------|
