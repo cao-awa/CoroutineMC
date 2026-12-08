@@ -2,7 +2,7 @@
 
 [English](README.md) | [中文](README_zh.md)
 
-CoroutineMC（CMC）首先是一个 Minecraft 优化模组，使用 Kotlin 协程并行 tick 所有的可 tick 对象，同时也
+CoroutineMC（CMC）首先是一个 Minecraft 优化模组，使用 Kotlin 协程并行 tick 一些可 tick 对象，同时也
 包含各种细节优化，'coroutine' 这个命名不代表只用了协程。
 
 CMC 主要收集并按 chunk 分组实体与方块实体，然后由调度器用 Kotlin 协程进行 tick 实现并行。部分思路

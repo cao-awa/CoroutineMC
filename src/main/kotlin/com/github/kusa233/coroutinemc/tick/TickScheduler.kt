@@ -76,7 +76,7 @@ import java.util.function.ToLongFunction
  */
 object TickScheduler {
 
-    private val LOGGER = LogManager.getLogger("CoroutineMC")
+    private val LOGGER = LogManager.getLogger("TickScheduler")
 
     /**
      * Guards vanilla collections that are mutated from tick worker threads

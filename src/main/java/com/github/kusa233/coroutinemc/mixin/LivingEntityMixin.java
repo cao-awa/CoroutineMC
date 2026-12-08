@@ -16,6 +16,17 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
  * to millions of calls per tick. The result is constant for the duration of
  * one tick phase, so it is memoized per entity with a phase stamp.
  *
+ * The memo applies ONLY inside a parallel phase on a tick worker. Without
+ * the gate every other context also read the memo, and when the mod is
+ * disabled (enabled=false) phases stop running entirely — the phase stamp
+ * never advances, the stamp check always passes, and isPushable returned
+ * the value frozen at the last parallel phase forever (stale pushability
+ * across config toggles was the reported symptom). Gating on the
+ * thread-scoped worker context makes the cache correct by construction:
+ * outside phases (disabled config, main thread, client, drains) the wrapper
+ * always evaluates fresh, and when phases resume the first new stamp
+ * invalidates whatever the old phase left behind.
+ *
  * Stamp and value are packed into ONE volatile long (stamp in the high bits,
  * the boolean in bit 0), so a reader can never see a new stamp paired with a
  * stale value — or vice versa.
@@ -29,6 +40,9 @@ public abstract class LivingEntityMixin {
 
     @WrapMethod(method = "isPushable()Z")
     private boolean coroutinemc$cachedIsPushable(Operation<Boolean> original) {
+        if (!TickScheduler.isWorkerTickThread()) {
+            return original.call();
+        }
         long memo = coroutinemc$pushableMemo;
         long stamp = TickScheduler.currentTickPhaseStamp();
         if ((memo >>> 1) == stamp && memo != 0L) {
