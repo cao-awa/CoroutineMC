@@ -59,6 +59,8 @@ concurrent-sort-race downgrades (the only silent behavior change this mod makes)
 default off: block entities routinely share mutable state across chunks (Create / Mekanism / AE2 networks, hopper
 chains) which CMC does not protect.
 
+`parallel_dimensions` used to toggle the mod enable dimensions async ticking, vanilla tick will be use when false. default on.
+
 `atomic_chunk_tick` controls whether one chunk's entities always tick in one group. default `true` (recommended):
 same-chunk interactions (pushes, breeding, same-tile inventories) keep vanilla order, and a dense chunk (mob farm,
 item pile) becomes one oversized group — serialized like vanilla, less parallel. `false` splits dense chunks across

@@ -64,18 +64,3 @@
   chunk state (benign same-state re-writes stay silent — vanilla's own
   sequential fluid flow behaves the same) and read it through the level
   captured at defer time, not a thread-local the replaying thread never had.
-
-## Known limitations
-
-- Chunk random ticks are not parallelized (vanilla guards the shared level
-  RNG with ThreadingDetector).
-- Parallel dimensions serialize each level's chunk-system work back onto
-  the server thread (ownership); the parallel win lives in the entity
-  phases. Cross-level interactions that assume sequential level ticks
-  (portal transfers are server-thread-owned now; other mod machinery may
-  not be) can be disabled via `parallel_dimensions: false`.
-- Tick order differs from vanilla at group boundaries; with
-  `atomic_chunk_tick: false` also within a chunk. Replays and tick-by-tick
-  recordings cannot be identical to vanilla in either mode.
-- Block entity ticking defaults to off — cross-chunk shared state
-  (Create/Mekanism/AE2 networks, hopper chains) is not protected.
