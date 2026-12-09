@@ -2,6 +2,7 @@ package com.github.kusa233.coroutinemc.mixin;
 
 import com.github.kusa233.coroutinemc.tick.TickScheduler;
 import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.TickRateManager;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
@@ -130,18 +131,35 @@ public abstract class LevelMixin {
     }
 
     /**
-     * Chunk writes are main-thread-only (C2ME even throws "Async chunk
-     * modification" on workers). Block changes triggered by worker entity
-     * ticks (villagers farming, sheep eating grass) go through the phase-local
-     * overlay FIRST — so every same-phase reader (getBlockState below) sees
-     * the new state immediately — and are replayed onto the real chunks by
-     * the phase-end drain on the server thread, in call order. Readers see
-     * phase-consistent overlay state until the drain commits it: not vanilla
-     * write-through, but no silent lost updates either.
+     * Chunk writes run ONLY on the real owner thread (isServerTickThread:
+     * inside ServerLevel.tick AND not the dimension thread — C2ME throws
+     * "Async chunk modification" for anyone else touching LevelChunk). Every
+     * other context — worker inside a grouped tick, the dimension thread
+     * ANYWHERE (its fluid ticks run outside grouped phases) — writes through
+     * the phase-local overlay FIRST (so every same-phase reader below sees
+     * the new state immediately) and the write replays onto the real chunks
+     * by the phase-end drain on the owning thread, in call order.
      */
     @WrapMethod(method = "setBlock(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;II)Z")
     private boolean coroutinemc$deferredSetBlock(BlockPos pos, BlockState state, int flags, int recursionDepth, Operation<Boolean> original) {
-        if (!TickScheduler.isInGroupedTick() || TickScheduler.isServerTickThread()) {
+        // Client levels (this base-class mixin also applies to ClientLevel):
+        // the render thread's packet-driven writes must never defer — they
+        // have no server-side owner to replay onto, and deferring them both
+        // freezes the client view and pollutes the server's drain queue.
+        if (((Level) (Object) this).isClientSide()) {
+            return original.call(pos, state, flags, recursionDepth);
+        }
+        if (TickScheduler.isOnServerThread()) {
+            // Direct server-thread write. It must WIN over any stale overlay
+            // entry a dimension thread may still hold for this position: a
+            // portal created here (PortalForcer on the server thread) while
+            // the destination dimension ticks on its thread would otherwise
+            // be clobbered by the dimension's later replay of an older
+            // deferred state — and the dimension's reads would keep seeing
+            // the stale overlay instead of this fresh write. Invalidate the
+            // position in EVERY active overlay: the write is the newest
+            // truth; readers fall through to the chunk.
+            TickScheduler.invalidateOverlays(((Level) (Object) this), pos);
             return original.call(pos, state, flags, recursionDepth);
         }
         // Vanilla returns false (and skips neighbour updates) when the new
@@ -154,13 +172,45 @@ public abstract class LevelMixin {
             return false;
         }
         TickScheduler.recordWorkerSetBlock(pos, state);
+        // The replay's diagnostics need the level ON THE SERVER THREAD, where
+        // no thread-local holds it. Captured here, at defer time. The cast is
+        // guarded: this Level-mixin also applies to ClientLevel (the base
+        // class is shared), and while the client never reaches this deferred
+        // branch in practice, the capture must not turn a would-be-benign
+        // path into a ClassCastException.
+        ServerLevel level = ((Object) this instanceof ServerLevel) ? (ServerLevel) (Object) this : null;
         TickScheduler.deferMainThreadWork(() -> {
             // The replay must tell the truth too: a false here means the real
             // write failed (out-of-height, wrong chunk state) and vanilla
             // silently dropped it — warn with both states so the mismatch is
             // diagnosable instead of a silent lost write.
-            if (!original.call(pos, state, flags, recursionDepth)) {
-                TickScheduler.warnOverlayWriteLost(pos, state);
+            //
+            // Inside a replay BATCH (see TickScheduler.runReplayBatch), the
+            // NEIGHBOR flag is stripped and the position recorded instead:
+            // shape cascades must not run per-write — mid-batch a portal
+            // block's neighbours are not yet written and
+            // NetherPortalBlock.updateShape would dismantle the "incomplete"
+            // gate (the one-lonely-portal-block breakage). The batch fires
+            // all cascades once, after the last write committed.
+            int replayFlags = flags;
+            if (TickScheduler.isReplayingServerTask() && (flags & 1) != 0) {
+                replayFlags = flags & ~1;
+                TickScheduler.noteReplayedShapeUpdate(pos);
+            }
+            // STALE-WRITE ARBITRATION: a direct server-thread write (e.g. a
+            // portal created by PortalForcer while the destination dimension
+            // ticks on its thread) removes its position from the level's
+            // active overlay — that direct write is the NEWEST truth. This
+            // deferred replay is now STALE for this position: replaying it
+            // would resurrect an older state over the newer one. Skip it.
+            if (level != null && TickScheduler.isReplayingServerTask() &&
+                TickScheduler.isOverlayInvalidated(level, pos)) {
+                return;
+            }
+            if (!original.call(pos, state, replayFlags, recursionDepth)) {
+                if (level != null) {
+                    TickScheduler.warnOverlayWriteLost(level, pos, state);
+                }
             }
         });
         return true;
@@ -168,7 +218,10 @@ public abstract class LevelMixin {
 
     @WrapMethod(method = "removeBlock(Lnet/minecraft/core/BlockPos;Z)Z")
     private boolean coroutinemc$deferredRemoveBlock(BlockPos pos, boolean includeFluids, Operation<Boolean> original) {
-        if (!TickScheduler.isInGroupedTick() || TickScheduler.isServerTickThread()) {
+        if (((Level) (Object) this).isClientSide()) {
+            return original.call(pos, includeFluids);
+        }
+        if (TickScheduler.isServerTickThread()) {
             return original.call(pos, includeFluids);
         }
         TickScheduler.recordWorkerRemoveBlock(pos);
@@ -184,7 +237,10 @@ public abstract class LevelMixin {
      */
     @Inject(method = "getBlockState(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;", at = @At("HEAD"), cancellable = true)
     private void coroutinemc$overlayGetBlockState(BlockPos pos, CallbackInfoReturnable<BlockState> cir) {
-        if (!TickScheduler.isInGroupedTick() || TickScheduler.isServerTickThread()) {
+        if (((Level) (Object) this).isClientSide()) {
+            return;
+        }
+        if (TickScheduler.isServerTickThread()) {
             return;
         }
         BlockState overlay = TickScheduler.getWorkerOverlayBlockState(pos);
@@ -238,7 +294,10 @@ public abstract class LevelMixin {
      */
     @Inject(method = "getFluidState(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/material/FluidState;", at = @At("HEAD"), cancellable = true)
     private void coroutinemc$overlayGetFluidState(BlockPos pos, CallbackInfoReturnable<FluidState> cir) {
-        if (!TickScheduler.isInGroupedTick() || TickScheduler.isServerTickThread()) {
+        if (((Level) (Object) this).isClientSide()) {
+            return;
+        }
+        if (TickScheduler.isServerTickThread()) {
             return;
         }
         FluidState overlay = TickScheduler.getWorkerOverlayFluidState(pos);
@@ -255,7 +314,11 @@ public abstract class LevelMixin {
      */
     @WrapMethod(method = "blockEntityChanged(Lnet/minecraft/core/BlockPos;)V")
     private void coroutinemc$deferredBlockEntityChanged(BlockPos pos, Operation<Void> original) {
-        if (!TickScheduler.isInGroupedTick() || TickScheduler.isServerTickThread()) {
+        if (((Level) (Object) this).isClientSide()) {
+            original.call(pos);
+            return;
+        }
+        if (TickScheduler.isServerTickThread()) {
             original.call(pos);
             return;
         }

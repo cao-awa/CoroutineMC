@@ -71,4 +71,30 @@ public abstract class ServerChunkCacheMixin {
             original.call(pos);
         }
     }
+
+    /**
+     * Chunk-system round-trip for parallel dimensions: the chunk cache's
+     * tick (ticket purges, distance-manager updates, random/block ticks,
+     * ChunkMap.tick) is the one part of a level's tick that vanilla and C2ME
+     * hard-bind to the owning SERVER thread — a dimension thread running it
+     * trips "Async update chunks"/"Async ticking server chunk manager" (the
+     * field-based ownership cannot be split). Instead of taking the field
+     * over, the dimension thread hands the whole call to the server thread
+     * and waits: the server thread executes it while pumping (during its
+     * own barrier or the dimension join), so the dimension's chunk-system
+     * work serializes with the overworld's on the server thread — the
+     * parallel win stays where it is big: each dimension's entity phases on
+     * the worker pool, overlapping the other dimensions and the overworld.
+     */
+    @WrapMethod(method = "tick(Ljava/util/function/BooleanSupplier;Z)V")
+    private void coroutinemc$serverOwnedChunkTick(java.util.function.BooleanSupplier hasTimeLeft, boolean tickChunks, Operation<Void> original) {
+        // Thread-identity gate (not tick-context): the server thread runs its
+        // own chunk ticks directly wherever it stands — the tick-context gate
+        // deadlocked a post-tick caller against itself.
+        if (TickScheduler.isOnServerThread()) {
+            original.call(hasTimeLeft, tickChunks);
+            return;
+        }
+        TickScheduler.runOnServerThreadAndWait(() -> original.call(hasTimeLeft, tickChunks));
+    }
 }

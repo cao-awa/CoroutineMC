@@ -20,10 +20,15 @@ import net.minecraft.server.permissions.PermissionLevel
  * /coroutinemc enabled <true|false>              master switch (false = all vanilla)
  * /coroutinemc entities <true|false>             async entity ticking
  * /coroutinemc block_entities <true|false>       async block entity ticking
+ * /coroutinemc dimensions <true|false>           parallel dimension ticking
+ * /coroutinemc atomic_chunk_tick <true|false>     chunk-atomic grouping vs splittable deal
  * ```
  *
  * Every change takes effect immediately (the mixin gates are re-evaluated on
  * each tick) and is written back to `config/coroutinemc.json`.
+ *
+ * `atomic_chunk_tick` re-assignment only affects levels whose next tick has
+ * not started; the current tick's groups were built under the old mode.
  */
 object CoroutineMCCommand {
 
@@ -59,6 +64,22 @@ object CoroutineMCCommand {
                                 }
                             )
                     )
+                    .then(
+                        Commands.literal("dimensions")
+                            .then(
+                                Commands.argument("value", BoolArgumentType.bool()).executes { context ->
+                                    toggle(context, "parallel_dimensions", TickScheduler::setParallelDimensions)
+                                }
+                            )
+                    )
+                    .then(
+                        Commands.literal("atomic_chunk_tick")
+                            .then(
+                                Commands.argument("value", BoolArgumentType.bool()).executes { context ->
+                                    toggleAtomicChunkTick(context, BoolArgumentType.getBool(context, "value"))
+                                }
+                            )
+                    )
             )
         }
     }
@@ -84,6 +105,22 @@ object CoroutineMCCommand {
         val effective = if (TickScheduler.config.enabled) "" else " (ignored while enabled=false)"
         context.source.sendSuccess(
             { Component.literal("CoroutineMC: $key set to $value$effective. Config saved.") },
+            true
+        )
+        return 1
+    }
+
+    private fun toggleAtomicChunkTick(context: CommandContext<CommandSourceStack>, value: Boolean): Int {
+        TickScheduler.setAtomicChunkTick(value)
+        val hint = if (value) {
+            // Whole chunks stay in one group: vanilla intra-chunk order.
+            "chunks are atomic again: same-chunk entities keep vanilla order, dense chunks serialize on one group"
+        } else {
+            // Chunks over one group's share split round-robin across groups.
+            "chunks are splittable: dense chunks spread across groups, same-chunk entities tick concurrently (order deviates from vanilla)"
+        }
+        context.source.sendSuccess(
+            { Component.literal("CoroutineMC: atomic_chunk_tick=$value — $hint. Effective from each level's next tick. Config saved.") },
             true
         )
         return 1
@@ -120,7 +157,8 @@ object CoroutineMCCommand {
                     // working scheduler as disabled. The config view plus the
                     // settle-window note is the honest status.
                     "CoroutineMC: async flags: entities=${config.asyncEntities}, " +
-                        "block_entities=${config.asyncBlockEntities}" +
+                        "block_entities=${config.asyncBlockEntities}, " +
+                        "dimensions=${config.parallelDimensions}" +
                         if (config.enabled && config.type != CoroutineType.MAIN) {
                             " (engages once each level passes its 200-tick settle window)"
                         } else {
