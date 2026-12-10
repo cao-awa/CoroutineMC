@@ -29,6 +29,9 @@ public abstract class LivingEntityMixin {
 
     @WrapMethod(method = "isPushable()Z")
     private boolean coroutinemc$cachedIsPushable(Operation<Boolean> original) {
+        if (!TickScheduler.isWorkerTickThread()) {
+            return original.call();
+        }
         long memo = coroutinemc$pushableMemo;
         long stamp = TickScheduler.currentTickPhaseStamp();
         if ((memo >>> 1) == stamp && memo != 0L) {

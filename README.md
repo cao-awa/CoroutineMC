@@ -2,11 +2,11 @@
 
 [English](README.md) | [中文](README_zh.md)
 
-CoroutineMC (CMC) primary is a Minecraft optimization mod, using Kotlin coroutine to paralleling tick the tickable, but
+CoroutineMC (CMC) is a Minecraft optimization mod, using Kotlin coroutine (Dispatchers.Default) to schedule some tickable to platform threads to achieve parallelization, but
 misc optimizations for details, the 'coroutine' naming not means only coroutine.
 
 Primarily, CMC collect and grouped entities and block entities, then tick it by scheduler using Kotlin
-coroutine, make ticks parallel. some ideas are drawn from Folia and Leave.
+coroutine, make ticks parallel, a parallel strategy is also applied across multiple dimensions. some ideas are drawn from Folia and Leaves.
 
 CMC also make caches and others.
 
@@ -19,7 +19,7 @@ and [C2ME](https://github.com/RelativityMC/C2ME-fabric), recommend use the newes
 
 ### Entities tick
 
-Entities cramming in a 3x3 space, running on Intel Ultra 5 125H CPU.
+Entities cramming in a 3x3 space, running on Intel Ultra 5 125H CPU, only entities tick time (not server total time).
 
 | Type/Count | 450                         | 780                             |
 |------------|-----------------------------|---------------------------------|
@@ -51,13 +51,15 @@ concurrent-sort-race downgrades (the only silent behavior change this mod makes)
 `coroutine_type` used to set which type coroutine will be used, default `default`, options: `default` and
 `main`, if you don't know what you're doing, then don't change it.
 
-`group_count` used to set workers count, usually is `0` mean automatically set (2x CPU cores).
+`group_count` used to set group count, usually is `0` mean automatically set (2x CPU cores).
 
 `async_entities` used to toggle the mod enable entities async ticking, vanilla tick will be used when false. default on.
 
 `async_block_entities` used to toggle the mod enable block entities async ticking, vanilla tick will be used when false.
 default off: block entities routinely share mutable state across chunks (Create / Mekanism / AE2 networks, hopper
 chains) which CMC does not protect.
+
+`parallel_dimensions` used to toggle the mod enable dimensions async ticking, vanilla tick will be use when false. default on.
 
 `atomic_chunk_tick` controls whether one chunk's entities always tick in one group. default `true` (recommended):
 same-chunk interactions (pushes, breeding, same-tile inventories) keep vanilla order, and a dense chunk (mob farm,

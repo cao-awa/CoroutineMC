@@ -2,11 +2,11 @@
 
 [English](README.md) | [中文](README_zh.md)
 
-CoroutineMC（CMC）首先是一个 Minecraft 优化模组，使用 Kotlin 协程并行 tick 所有的可 tick 对象，同时也
+CoroutineMC（CMC）是一个 Minecraft 优化模组，使用 Kotlin 协程（Dispatchers.Default）调度一些可 tick 对象到多个平台线程实现并行化，同时也
 包含各种细节优化，'coroutine' 这个命名不代表只用了协程。
 
-CMC 主要收集并按 chunk 分组实体与方块实体，然后由调度器用 Kotlin 协程进行 tick 实现并行。部分思路
-参考了 Folia 和 Leave。
+CMC 主要收集并按 chunk 分组实体与方块实体，然后由调度器用 Kotlin 协程进行 tick 实现并行，同时对多个维度也采取并行策略。部分思路
+参考了 Folia 和 Leaves。
 
 CMC 也做缓存等其他优化。
 
@@ -19,7 +19,7 @@ CMC 兼容 [Lithium](https://github.com/caffeinemc/lithium-fabric)
 
 ### 实体 tick
 
-实体挤在 3x3 的空间内，运行于 Intel Ultra 5 125H CPU。
+实体挤在 3x3 的空间内，运行于 Intel Ultra 5 125H CPU，仅实体刻计数（非服务端总时间）。
 
 | 类型/数量 | 450                    | 780                        |
 |-------|------------------------|----------------------------|
@@ -46,12 +46,14 @@ CMC 兼容 [Lithium](https://github.com/caffeinemc/lithium-fabric)
 
 `coroutine_type` 用于设置使用的协程类型，默认 `default`，可选项：`default` 和 `main`，如果你不知道自己在做什么，就不要改它。
 
-`group_count` 用于设置 worker 数量，通常为 `0`，表示自动设置（2 倍 CPU 核数）。
+`group_count` 用于设置并行组数量，通常为 `0`，表示自动设置（2 倍 CPU 核数）。
 
 `async_entities` 用于切换模组的实体异步 tick，false 时使用原版 tick。默认开启。
 
 `async_block_entities` 用于切换模组的方块实体异步 tick，false 时使用原版 tick。默认关闭：方块实体
 经常跨 chunk 共享可变状态（Create / Mekanism / AE2 网络、漏斗链），CMC 对此不做保护。
+
+`parallel_dimensions` 用于切换模组的维度异步 tick，false 时使用原版 tick，默认开启。
 
 `atomic_chunk_tick` 控制同一个 chunk 的实体是否始终在同一个组内 tick。默认 `true`（推荐）：同 chunk
 的交互（推挤、繁育、同容器库存）保持原版顺序，而密集 chunk（刷怪塔、掉落物堆）会形成一个超大的组 ——
