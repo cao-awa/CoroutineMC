@@ -32,18 +32,3 @@
   drain window, where code running outside any level tick (deferred-work
   replay) captures a random into long-lived structures that a worker later
   rolls.
-
-## New
-
-- `/coroutinemc dimensions <true|false>` and the `parallel_dimensions`
-  config (default true in the shipped default_config.json).
-
-## Known limitations
-
-- Chunk random ticks are not parallelized (vanilla guards the shared level
-  RNG with ThreadingDetector).
-- Tick order differs from vanilla at group boundaries; with
-  `atomic_chunk_tick: false` also within a chunk. Replays and tick-by-tick
-  recordings cannot be identical to vanilla in either mode.
-- Block entity ticking defaults to off — cross-chunk shared state
-  (Create/Mekanism/AE2 networks, hopper chains) is not protected.
