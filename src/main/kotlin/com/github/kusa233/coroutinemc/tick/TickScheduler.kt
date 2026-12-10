@@ -410,6 +410,26 @@ object TickScheduler {
     }
 
     /**
+     * RandomSource for code running on the server thread OUTSIDE a level
+     * tick — chiefly the DRAIN/replay of deferred work: entities spawned
+     * there capture a random into their brain (AcquirePoi's
+     * JitteredLinearRetry grabs ServerLevel.getRandom at capture time), and
+     * that captured source is later rolled on a WORKER during the entity
+     * phase. Handing out the level's ThreadingDetector-guarded random here
+     * means a cross-thread use later — C2ME's async catcher fires. A plain
+     * unguarded source (seeded ad hoc, for variance) is safe to roll from
+     * any thread.
+     */
+    @JvmStatic
+    fun getReplayRandom(): RandomSource? {
+        if (!isDrainingMainThreadWork()) return null
+        return replayRandom ?: RandomSource.create(System.nanoTime()).also { replayRandom = it }
+    }
+
+    @Volatile
+    private var replayRandom: RandomSource? = null
+
+    /**
      * Per-worker phase seed (see [getWorkerRandom]); set by each group
      * coroutine before it starts ticking items, cleared afterwards.
      */

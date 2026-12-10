@@ -6,7 +6,9 @@
   "mixins": [
     "ClassInstanceMultiMapMixin",
     "ChunkMapEntityMixin",
+    "BaseSpawnerMixin",
     "DistanceManagerMixin",
+    "NaturalSpawnerMixin",
     "CollectingNeighborUpdaterMixin",
     "EntityMixin",
     "EntitySectionStorageMixin",

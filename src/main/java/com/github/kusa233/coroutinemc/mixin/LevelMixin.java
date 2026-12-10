@@ -60,6 +60,13 @@ public abstract class LevelMixin {
      * and spawning roll it on the server thread every tick), so a worker
      * rolling it races the guard and crashes. Workers ticking entities in
      * coroutine groups get a private, per-thread stream instead.
+     *
+     * The DRAIN context (server thread, outside any level tick) also must
+     * not receive the guarded source: code there captures it into long-lived
+     * structures (AcquirePoi's JitteredLinearRetry stores ServerLevel's
+     * random inside a villager's brain) that later roll it on a WORKER — a
+     * cross-thread use C2ME's async catcher reports. A plain source seeded
+     * ad hoc is handed out there instead.
      */
     @Inject(method = "getRandom()Lnet/minecraft/util/RandomSource;", at = @At("HEAD"), cancellable = true)
     private void coroutinemc$threadLocalRandom(CallbackInfoReturnable<RandomSource> cir) {
@@ -69,6 +76,11 @@ public abstract class LevelMixin {
         RandomSource workerRandom = TickScheduler.getWorkerRandom();
         if (workerRandom != null) {
             cir.setReturnValue(workerRandom);
+            return;
+        }
+        RandomSource replayRandom = TickScheduler.getReplayRandom();
+        if (replayRandom != null) {
+            cir.setReturnValue(replayRandom);
         }
     }
 
