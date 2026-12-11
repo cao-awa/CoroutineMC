@@ -164,11 +164,6 @@ class EntityIndexSnapshot private constructor(
          * warm-up exists to prevent. The invariant is: class in set ⇔ every
          * section of THIS snapshot has a real warmed bucket for it.
          */
-        private val warmedClasses = ConcurrentHashMap.newKeySet<Class<*>>()
-
-        @JvmStatic
-        fun isWarmedClass(type: Class<*>): Boolean = warmedClasses.contains(type)
-
         /** Lithium's entity-class-group buckets, pre-warmed per section copy. */
         private val lithiumWarmer by lazy {
             try {
@@ -210,6 +205,21 @@ class EntityIndexSnapshot private constructor(
         }
 
         /**
+         * ClassInstanceMultiMap's per-instance warmed-bucket set (see
+         * ClassInstanceMultiMapMixin): capture records on every SNAPSHOT
+         * copy's own map which classes it pre-warmed, so workers can take
+         * the lock-free path there and nowhere else — the live maps keep
+         * no instance set and stay fully guarded inside phases (the global
+         * set previously leaked the lock-free path to live maps and crashed
+         * them in HashMap.computeIfAbsent).
+         */
+        private val warmedTypesField by lazy {
+            try {
+                storageField?.type?.getDeclaredField("coroutinemc\$warmedTypes")?.apply { isAccessible = true }
+            } catch (_: Throwable) { null }
+        }
+
+        /**
          * Copies the live index on the server thread, before workers start.
          * Only sections whose chunk lies inside [allowedChunks] (the chunk
          * snapshot ring) are copied: an out-of-ring entity reached through a
@@ -225,12 +235,10 @@ class EntityIndexSnapshot private constructor(
          * be proven correct and is deliberately not attempted.
          */
         fun capture(storage: EntitySectionStorage<Entity>, allowedChunks: LongSet): EntityIndexSnapshot {
-            // Lifecycle reset FIRST, before any warm-up: a class surviving
-            // from an earlier phase (its entity since removed) would make
-            // worker find() take the lock-free path with no warmed bucket —
-            // straight into vanilla's lazy map put. The set must only ever
-            // describe THIS capture.
-            warmedClasses.clear()
+            // Section copies are rebuilt from scratch every phase; their
+            // per-instance warmed sets (see ClassInstanceMultiMapMixin) are
+            // fresh objects on the fresh copies, so there is nothing to
+            // reset here.
             val sections = Long2ObjectRBTreeMap<SectionEntry>()
             val columns = Long2ObjectRBTreeMap<Long2ObjectRBTreeMap<SectionEntry>>()
             val entityClasses = HashSet<Class<*>>()
@@ -276,8 +284,9 @@ class EntityIndexSnapshot private constructor(
             )
             // Warm every section copy's find(class) buckets for every class
             // present in this snapshot (concrete classes + superclass chain),
-            // then publish the set: find() for these classes is a pure read
-            // on the worker side.
+            // then record the accepted classes ON THE COPY'S OWN MAP: find()
+            // for those classes is a pure read on the worker side — per
+            // INSTANCE, never globally, so the live maps stay guarded.
             for (entity in sections.values.asSequence().flatMap { it.entities.asSequence() }) {
                 var type: Class<*>? = entity.javaClass
                 while (type != null) {
@@ -288,18 +297,28 @@ class EntityIndexSnapshot private constructor(
             if (entityClasses.isNotEmpty()) {
                 val storageFieldHandle = storageField
                 val find = findHandle
+                val warmedTypes = warmedTypesField
                 if (storageFieldHandle != null && find != null) {
                     for (entry in sections.values) {
                         val storage = storageFieldHandle.get(entry.section) ?: continue
+                        val accepted = HashSet<Class<*>>()
                         for (type in entityClasses) {
                             try {
                                 find.invoke(storage, type)
+                                accepted.add(type)
                             } catch (_: Throwable) {
                                 // Skip classes this multimap rejects.
                             }
                         }
+                        if (accepted.isNotEmpty() && warmedTypes != null) {
+                            try {
+                                @Suppress("UNCHECKED_CAST")
+                                warmedTypes.set(storage, accepted as java.util.Set<Class<*>>)
+                            } catch (_: Throwable) {
+                                // Diagnostic-grade failure: fall back to guarded find.
+                            }
+                        }
                     }
-                    warmedClasses.addAll(entityClasses)
                 }
             }
             return EntityIndexSnapshot(sections, columns, ringBounds)
