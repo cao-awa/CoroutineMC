@@ -66,12 +66,21 @@ class EntityIndexSnapshot private constructor(
 
     /** Visits only chunk columns overlapped by the query, in section-key order. */
     private inline fun forEachIntersecting(box: AABB, visitor: (SectionEntry) -> Boolean): Boolean {
+        // blockToSectionCoord already yields the chunk/section XZ coordinate
+        // (blocks / 16). The old code shifted it RIGHT BY 4 AGAIN — the
+        // double division matched the column keys only inside the origin
+        // chunk (0..15), so every snapshot query further than 16 blocks
+        // from origin addressed a nonexistent column and silently returned
+        // NOTHING: mobs, AI target searches and cramming counts saw empty
+        // piles on every worker while the live index (server-thread query)
+        // saw them fine — invisible everywhere the dev repros ran near
+        // (0,0).
         val minX = SectionPos.blockToSectionCoord(box.minX.toInt())
         val maxX = SectionPos.blockToSectionCoord(box.maxX.toInt())
         val minZ = SectionPos.blockToSectionCoord(box.minZ.toInt())
         val maxZ = SectionPos.blockToSectionCoord(box.maxZ.toInt())
-        for (cx in (minX shr 4)..(maxX shr 4)) {
-            for (cz in (minZ shr 4)..(maxZ shr 4)) {
+        for (cx in minX..maxX) {
+            for (cz in minZ..maxZ) {
                 val column = columns.get(ChunkPos.pack(cx, cz)) ?: continue
                 for (entry in column.values) {
                     if (entry.bounds.intersects(box) && !visitor(entry)) return false
