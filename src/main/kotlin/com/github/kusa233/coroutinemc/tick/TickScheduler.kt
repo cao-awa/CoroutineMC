@@ -362,6 +362,9 @@ object TickScheduler {
 
     @JvmStatic
     fun beginServerLevelTick(level: ServerLevel) {
+        if (serverThread == null) {
+            serverThread = Thread.currentThread()
+        }
         val ticks = (levelTickCounts[level] ?: 0) + 1
         levelTickCounts[level] = ticks
         if (ticks == LEVEL_SETTLE_TICKS && level !in announcedEngagement) {
@@ -458,6 +461,66 @@ object TickScheduler {
     @JvmStatic
     fun isWorkerTickThread(): Boolean =
         inGroupedTick && currentServerLevel.get() == null
+
+    // ─── Server-thread round-trips (worker → owner execution) ────────────
+
+    /**
+     * The server's own main thread, recorded at level-tick begin. Round-trip
+     * routing keys on THREAD IDENTITY (not tick context): the server thread
+     * is the executor of everything server-side and must never wait on the
+     * round-trip queue for itself.
+     */
+    @Volatile
+    private var serverThread: Thread? = null
+
+    /** Thread-identity check: true on the server's main thread, tick or not. */
+    @JvmStatic
+    fun isOnServerThread(): Boolean = Thread.currentThread() == serverThread
+
+    private class ServerTask(val run: Runnable)
+
+    /** Work handed from tick workers to the real server thread. */
+    private val serverTasks = java.util.concurrent.ConcurrentLinkedQueue<ServerTask>()
+
+    /**
+     * Submit [call] for execution on the server thread and block the caller
+     * until it returns the result. Serves worker contexts inside a grouped
+     * tick: the phase barrier pumps this queue while the server thread waits
+     * for the phase's groups, so a blocked worker's round-trip is served
+     * WITHOUT the phase ever finishing — the worker is one of the groups
+     * the barrier is waiting on. The server thread itself executes inline
+     * (identity, never waits for itself).
+     */
+    @JvmStatic
+    fun <T> runOnServerThreadAndCall(call: java.util.concurrent.Callable<T>): T {
+        if (Thread.currentThread() == serverThread) {
+            return call.call()
+        }
+        val future = java.util.concurrent.CompletableFuture<T>()
+        serverTasks.add(ServerTask {
+            try {
+                future.complete(call.call())
+            } catch (t: Throwable) {
+                future.completeExceptionally(t)
+            }
+        })
+        while (!future.isDone) {
+            LockSupport.parkNanos(50_000L)
+        }
+        return future.join()
+    }
+
+    /** Server-thread-only: run every queued worker round-trip. */
+    private fun pumpServerTasks() {
+        while (true) {
+            val task = serverTasks.poll() ?: break
+            try {
+                task.run.run()
+            } catch (t: Throwable) {
+                LOGGER.error("Server-thread round-trip failed", t)
+            }
+        }
+    }
 
     /**
      * Per-phase entity index snapshot (null outside a grouped tick); served
@@ -794,12 +857,19 @@ object TickScheduler {
                 // real tick failure.
                 while (done.get() < total && !watchDogFired.get()) {
                     checkWatchdog(watchDogFired, phaseStartNanos, done, total, sources, failure)
+                    pumpServerTasks()
                     LockSupport.parkNanos(50_000L)
                 }
             } else {
                 var idleRounds = 0
                 while (done.get() < total && !watchDogFired.get()) {
                     checkWatchdog(watchDogFired, phaseStartNanos, done, total, sources, failure)
+                    // Serve worker round-trips (portal search/creation and
+                    // any other server-thread-owned work a blocked worker
+                    // needs) while waiting for the phase's own groups: the
+                    // barrier is otherwise idle here, and the worker parked
+                    // on a round-trip is one of the groups being waited on.
+                    pumpServerTasks()
                     var progressed = false
                     for (source in sources) {
                         if (source.pendingTasksCount > 0) {
