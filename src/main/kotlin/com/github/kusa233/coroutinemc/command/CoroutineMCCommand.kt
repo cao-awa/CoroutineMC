@@ -47,7 +47,8 @@ object CoroutineMCCommand {
                         Commands.literal("entities")
                             .then(
                                 Commands.argument("value", BoolArgumentType.bool()).executes { context ->
-                                    toggle(context, "async_entities", TickScheduler::setEntitiesAsync)                                }
+                                    toggle(context, "async_entities", TickScheduler::setEntitiesAsync)
+                                }
                             )
                     )
                     .then(
