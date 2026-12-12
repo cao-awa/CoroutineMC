@@ -442,12 +442,15 @@ object TickScheduler {
      * Chunk snapshot lookup for worker threads (null on the server thread,
      * client, or outside a grouped tick). Hits are returned directly instead
      * of hopping a task to the main thread; misses fall through to vanilla.
+     * Chunk coordinates are only unique within a level: a portal lookup in
+     * another dimension must not reuse the ticking level's chunk.
      */
     @JvmStatic
-    fun getWorkerChunk(packed: Long): LevelChunk? {
+    fun getWorkerChunk(level: ServerLevel, packed: Long): LevelChunk? {
         if (!inGroupedTick) return null
         if (currentServerLevel.get() != null) return null
-        return workerChunks?.get(packed)
+        val chunk = workerChunks?.get(packed) ?: return null
+        return if (chunk.level === level) chunk else null
     }
 
     /**

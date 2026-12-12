@@ -26,6 +26,13 @@ java {
 loom {
     splitEnvironmentSourceSets()
 
+    runs {
+        register("portalRegression") {
+            server()
+            runDirectory.set(layout.buildDirectory.dir("portal-regression"))
+        }
+    }
+
     mods {
         register("coroutinemc") {
             sourceSet("main")
