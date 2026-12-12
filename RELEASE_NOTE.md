@@ -1,1 +1,1 @@
-# CoroutineMC 1.0.0-rc8
+# CoroutineMC 1.0.0-rc9
