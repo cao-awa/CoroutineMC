@@ -165,14 +165,20 @@ public abstract class LevelMixin {
         if (state == ((Level) (Object) this).getBlockState(pos)) {
             return false;
         }
-        TickScheduler.recordWorkerSetBlock(pos, state);
+        // Callers routinely pass a REUSED MutableBlockPos (vanilla's random
+        // tick / neighbour-update loops re-point one instance per step); the
+        // deferred replay below runs at the phase-end drain, long after the
+        // caller moved the pos on. Snapshot the position so the replay
+        // targets the block that was actually written.
+        BlockPos immutablePos = pos.immutable();
+        TickScheduler.recordWorkerSetBlock(immutablePos, state);
         TickScheduler.deferMainThreadWork(() -> {
             // The replay must tell the truth too: a false here means the real
             // write failed (out-of-height, wrong chunk state) and vanilla
             // silently dropped it — warn with both states so the mismatch is
             // diagnosable instead of a silent lost write.
-            if (!original.call(pos, state, flags, recursionDepth)) {
-                TickScheduler.warnOverlayWriteLost(pos, state);
+            if (!original.call(immutablePos, state, flags, recursionDepth)) {
+                TickScheduler.warnOverlayWriteLost(immutablePos, state);
             }
         });
         return true;
@@ -183,8 +189,12 @@ public abstract class LevelMixin {
         if (!TickScheduler.isInGroupedTick() || TickScheduler.isServerTickThread()) {
             return original.call(pos, includeFluids);
         }
-        TickScheduler.recordWorkerRemoveBlock(pos);
-        TickScheduler.deferMainThreadWork(() -> original.call(pos, includeFluids));
+        // See coroutinemc$deferredSetBlock: the pos may be a REUSED
+        // MutableBlockPos that the caller re-points before the phase-end
+        // drain replays this — snapshot it.
+        BlockPos immutablePos = pos.immutable();
+        TickScheduler.recordWorkerRemoveBlock(immutablePos);
+        TickScheduler.deferMainThreadWork(() -> original.call(immutablePos, includeFluids));
         return true;
     }
 
@@ -271,6 +281,9 @@ public abstract class LevelMixin {
             original.call(pos);
             return;
         }
-        TickScheduler.deferMainThreadWork(() -> original.call(pos));
+        // See coroutinemc$deferredSetBlock: snapshot against a reused
+        // MutableBlockPos the caller re-points before the drain runs.
+        BlockPos immutablePos = pos.immutable();
+        TickScheduler.deferMainThreadWork(() -> original.call(immutablePos));
     }
 }
