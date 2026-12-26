@@ -19,6 +19,7 @@ import net.minecraft.server.level.ServerChunkCache
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.util.RandomSource
 import net.minecraft.world.level.ChunkPos
+import net.minecraft.world.level.Level
 import net.minecraft.world.level.block.state.BlockState
 import net.minecraft.world.level.chunk.LevelChunk
 import net.minecraft.world.level.entity.EntityTickList
@@ -98,6 +99,16 @@ object TickScheduler {
      */
     @JvmField
     val LOCK = Any()
+
+    /**
+     * Dedicated monitor for Entity riding-graph mutations (startRiding,
+     * removeVehicle/stopRiding, ejectPassengers, addPassenger,
+     * removePassenger) during grouped ticks. Kept separate from [LOCK] so
+     * riding callbacks (e.g. game events / pose updates) cannot form a
+     * lock-order cycle with entity-list locks.
+     */
+    @JvmField
+    val RIDING_LOCK = Any()
 
     /**
      * Phase context, THREAD-SCOPED: true only on the server thread while it
@@ -244,9 +255,11 @@ object TickScheduler {
 
     /** Replay of a worker's overlay write failed at drain time — diagnose it. */
     @JvmStatic
-    fun warnOverlayWriteLost(pos: BlockPos, expected: BlockState) {
-        val level = overlayLevel
-        val actual = level?.getBlockState(pos)
+    fun warnOverlayWriteLost(level: Level, pos: BlockPos, expected: BlockState) {
+        val actual = level.getBlockState(pos)
+        if (actual == expected) {
+            return
+        }
         LOGGER.warn(
             "Overlay write lost at {}: expected {}, chunk holds {} — vanilla dropped the setBlock replay",
             pos.toShortString(),
