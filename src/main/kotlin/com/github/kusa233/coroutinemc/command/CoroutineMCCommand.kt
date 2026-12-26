@@ -64,6 +64,16 @@ object CoroutineMCCommand {
                     )
                     .then(
                         Commands.literal("neighbor_entity_tick")
+                            .executes { context ->
+                                val next = !TickScheduler.config.neighborEntityTick
+                                TickScheduler.setNeighborEntityTick(next)
+                                val effective = if (TickScheduler.config.enabled) "" else " (ignored while enabled=false)"
+                                context.source.sendSuccess(
+                                    { Component.literal("CoroutineMC: neighbor_entity_tick set to $next$effective. Config saved.") },
+                                    true
+                                )
+                                1
+                            }
                             .then(
                                 Commands.argument("value", BoolArgumentType.bool()).executes { context ->
                                     toggle(context, "neighbor_entity_tick", TickScheduler::setNeighborEntityTick)

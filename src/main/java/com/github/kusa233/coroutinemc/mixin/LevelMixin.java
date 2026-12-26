@@ -170,15 +170,15 @@ public abstract class LevelMixin {
         // deferred replay below runs at the phase-end drain, long after the
         // caller moved the pos on. Snapshot the position so the replay
         // targets the block that was actually written.
+        Level self = (Level) (Object) this;
         BlockPos immutablePos = pos.immutable();
         TickScheduler.recordWorkerSetBlock(immutablePos, state);
         TickScheduler.deferMainThreadWork(() -> {
-            // The replay must tell the truth too: a false here means the real
-            // write failed (out-of-height, wrong chunk state) and vanilla
-            // silently dropped it — warn with both states so the mismatch is
-            // diagnosable instead of a silent lost write.
+            // The replay must tell the truth too: a false here means vanilla
+            // refused the write. Pass `self` explicitly because overlayLevel
+            // is already cleared before the phase-end drain executes.
             if (!original.call(immutablePos, state, flags, recursionDepth)) {
-                TickScheduler.warnOverlayWriteLost(immutablePos, state);
+                TickScheduler.warnOverlayWriteLost(self, immutablePos, state);
             }
         });
         return true;

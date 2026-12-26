@@ -62,4 +62,80 @@ public abstract class EntityMixin {
     private static RandomSource coroutinemc$threadSafeEntityRandom(Operation<RandomSource> original) {
         return RandomSource.createThreadSafe();
     }
+
+    /**
+     * Riding mutations touch both the passenger's {@code vehicle} field and
+     * the vehicle's {@code passengers} list with strict mutual-consistency
+     * assertions in {@code addPassenger}/{@code removePassenger}. When
+     * {@code atomic_chunk_tick=false} splits nearby boats/entities across
+     * workers, two boats can race to call {@code sheep.startRiding(...)} and
+     * crash with {@code IllegalStateException: Use x.startRiding(y)}.
+     *
+     * Serialize all riding-graph mutations on a dedicated monitor during
+     * grouped ticks so {@code vehicle} and {@code passengers} always stay in
+     * lockstep without risking lock-order cycles with {@code TickScheduler.LOCK}.
+     */
+    @WrapMethod(method = "startRiding(Lnet/minecraft/world/entity/Entity;ZZ)Z")
+    private boolean coroutinemc$syncStartRiding(Entity vehicle, boolean force, boolean sendGameEvent, Operation<Boolean> original) {
+        if (!TickScheduler.isInGroupedTick()) {
+            return original.call(vehicle, force, sendGameEvent);
+        }
+        synchronized (TickScheduler.RIDING_LOCK) {
+            return original.call(vehicle, force, sendGameEvent);
+        }
+    }
+
+    @WrapMethod(method = "removeVehicle()V")
+    private void coroutinemc$syncRemoveVehicle(Operation<Void> original) {
+        if (!TickScheduler.isInGroupedTick()) {
+            original.call();
+            return;
+        }
+        synchronized (TickScheduler.RIDING_LOCK) {
+            original.call();
+        }
+    }
+
+    @WrapMethod(method = "ejectPassengers()V")
+    private void coroutinemc$syncEjectPassengers(Operation<Void> original) {
+        if (!TickScheduler.isInGroupedTick()) {
+            original.call();
+            return;
+        }
+        synchronized (TickScheduler.RIDING_LOCK) {
+            original.call();
+        }
+    }
+
+    @WrapMethod(method = "addPassenger(Lnet/minecraft/world/entity/Entity;)V")
+    private void coroutinemc$syncAddPassenger(Entity passenger, Operation<Void> original) {
+        if (!TickScheduler.isInGroupedTick()) {
+            original.call(passenger);
+            return;
+        }
+        synchronized (TickScheduler.RIDING_LOCK) {
+            original.call(passenger);
+        }
+    }
+
+    @WrapMethod(method = "removePassenger(Lnet/minecraft/world/entity/Entity;)V")
+    private void coroutinemc$syncRemovePassenger(Entity passenger, Operation<Void> original) {
+        if (!TickScheduler.isInGroupedTick()) {
+            original.call(passenger);
+            return;
+        }
+        synchronized (TickScheduler.RIDING_LOCK) {
+            original.call(passenger);
+        }
+    }
+
+    @WrapMethod(method = "getControlledVehicle()Lnet/minecraft/world/entity/Entity;")
+    private Entity coroutinemc$safeGetControlledVehicle(Operation<Entity> original) {
+        if (!TickScheduler.isInGroupedTick()) {
+            return original.call();
+        }
+        synchronized (TickScheduler.RIDING_LOCK) {
+            return original.call();
+        }
+    }
 }

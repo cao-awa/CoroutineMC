@@ -4,6 +4,7 @@
   "package": "com.github.kusa233.coroutinemc.mixin",
   "compatibilityLevel": "JAVA_25",
   "mixins": [
+    "AbstractBoatMixin",
     "ClassInstanceMultiMapMixin",
     "ChunkMapEntityMixin",
     "BaseSpawnerMixin",
@@ -18,6 +19,7 @@
     "JitteredLinearRetryMixin",
     "LevelChunkMixin",
     "LevelMixin",
+    "LevelTicksMixin",
     "LivingEntityMixin",
     "PersistentEntitySectionManagerAccessor",
     "PersistentEntitySectionManagerCallbackMixin",
