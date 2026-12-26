@@ -52,6 +52,16 @@ class EntityIndexSnapshot private constructor(
     )
 
     /**
+     * Isolated section copies handed out by [getSection] while lithium is
+     * present: lithium's `onEntityModifiedCachedBlock` (called from entity
+     * ticks via `getSection`) mutates the section's lazy `pushableEntities`
+     * cache WITHOUT taking the consumer monitor. That write must not land on
+     * the shared snapshot section other workers are iterating; a shadow copy
+     * per section per phase absorbs it instead (see [buildShadow]).
+     */
+    private val sectionShadows = ConcurrentHashMap<Long, EntitySection<Entity>>()
+
+    /**
      * A box fully inside the ring is served from the snapshot; anything that
      * pokes out would silently miss entities in the un-copied sections —
      * structure checks and cross-chunk searches would get a wrong answer
@@ -115,17 +125,20 @@ class EntityIndexSnapshot private constructor(
     }
 
     fun forEachAccessibleNonEmptySection(box: AABB, consumer: AbortableIterationConsumer<EntitySection<Entity>>): Continuation {
-        // Degraded-lithium backstop (see lithiumGroupGuard): lithium's
-        // section consumers lazily CREATE group buckets on the shared
-        // section copies — a COLD key is a WRITE to the fastutil group map,
-        // and two workers first-touching the same (section, group) corrupt
-        // it (ArrayIndexOutOfBoundsException from
-        // Reference2ReferenceArrayMap.put, "Index N out of bounds for length
-        // 0" — the production crash). With the capture warm-up alive every
-        // real query is a pure read and the consumer runs unsynchronized;
-        // the monitor is only taken when lithium is present but its warm-up
-        // could not be built (degraded mode: correct over fast).
-        val guard = lithiumGroupGuard
+        // Lithium section-cache guard: lithium's section consumers lazily
+        // CREATE per-section caches on the shared snapshot copies — the
+        // entity-class-group buckets (Reference2ReferenceArrayMap.put race)
+        // AND the pushable-entity cache (ReferenceMaskedList built by
+        // startFilteringPushableEntities). Concurrent worker queries on the
+        // same section race on those unsynchronized structures: the group map
+        // corrupts (ArrayIndexOutOfBoundsException), and the masked list's
+        // iterator can read an element slot before its writer published it —
+        // null entity -> Entity.getBoundingBox NPE inside
+        // lithium$collectPushableEntities. Every lithium consumer therefore
+        // runs under the section monitor (per section, so different sections
+        // still run in parallel). The getSection() write path is isolated by
+        // sectionShadows instead (it cannot take this monitor).
+        val guard = lithiumSectionGuard
         val completed = forEachIntersecting(box) { entry ->
             val section = entry.section
             if (section.isEmpty || !section.status.isAccessible) return@forEachIntersecting true
@@ -139,7 +152,26 @@ class EntityIndexSnapshot private constructor(
         return if (completed) Continuation.CONTINUE else Continuation.ABORT
     }
 
-    fun getSection(packed: Long): EntitySection<Entity>? = sections.get(packed)?.section
+    fun getSection(packed: Long): EntitySection<Entity>? {
+        val entry = sections.get(packed) ?: return null
+        if (!lithiumSectionGuard) return entry.section
+        return sectionShadows.computeIfAbsent(packed) { buildShadow(entry) }
+    }
+
+    /**
+     * A private copy of [entry]'s section for the lithium mutation path
+     * (EntitySectionStorage.getSection -> lithium$onEntityModifiedCachedBlock).
+     * It has NO pushable-entity cache, so onEntityModifiedCachedBlock takes
+     * the "cache absent" branch and never touches the shared snapshot copy.
+     * Group buckets are warmed like the main copies so any read-side lazy
+     * group lookup on a shadow stays a pure read.
+     */
+    private fun buildShadow(entry: SectionEntry): EntitySection<Entity> {
+        val shadow = EntitySection(Entity::class.java, entry.section.status)
+        for (entity in entry.entities) shadow.add(entity)
+        lithiumWarmer?.warm(shadow)
+        return shadow
+    }
 
     fun getExistingSectionsInChunk(packedChunk: Long): List<EntitySection<Entity>> =
         columns.get(packedChunk)?.values?.map { it.section } ?: emptyList()
@@ -191,21 +223,33 @@ class EntityIndexSnapshot private constructor(
          * section of THIS snapshot has a real warmed bucket for it.
          */
         /**
-         * True when consumers of section copies must be serialized: lithium
-         * is present (its group lookup writes lazily into shared copies) but
-         * the warm-up could not be built, so group buckets are COLD for the
-         * workers. Without lithium there is no such write; with a working
-         * warm-up every bucket is pre-populated before the phase starts, so
-         * consumers are safe unsynchronized in both cases.
+         * True when lithium section consumers must be serialized per section.
+         * Lithium keeps TWO lazy per-section caches on the shared snapshot
+         * copies: the entity-class-group buckets AND the pushable-entity cache
+         * (ReferenceMaskedList, populated lazily by
+         * startFilteringPushableEntities inside collectPushableEntities).
+         * Both are mutated by the consumer call itself, so whenever either
+         * feature is present every consumer runs under the section monitor
+         * (the getSection mutation path is isolated via sectionShadows, which
+         * cannot take that monitor). Without lithium none of these writes
+         * exist and consumers stay lock-free.
          */
-        private val lithiumGroupGuard by lazy {
-            lithiumGroupsPresent && lithiumWarmer == null
+        private val lithiumSectionGuard by lazy {
+            lithiumGroupsPresent || lithiumPushableCachePresent
         }
 
         private val lithiumGroupsPresent by lazy {
             try {
                 EntitySection::class.java.getDeclaredField("storage").apply { isAccessible = true }
                     .type.methods.any { it.name == "lithium\$getAllOfGroupType" }
+            } catch (_: Throwable) { false }
+        }
+
+        /** Lithium's pushable-entity cache (mixin-added field/method on EntitySection). */
+        private val lithiumPushableCachePresent by lazy {
+            try {
+                EntitySection::class.java.declaredFields.any { it.name == "pushableEntities" } ||
+                    EntitySection::class.java.methods.any { it.name == "lithium\$collectPushableEntities" }
             } catch (_: Throwable) { false }
         }
 

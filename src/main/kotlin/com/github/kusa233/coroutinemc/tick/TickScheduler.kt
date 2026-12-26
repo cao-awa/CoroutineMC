@@ -13,6 +13,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents
 import net.minecraft.core.BlockPos
 import net.minecraft.server.level.ServerChunkCache
 import net.minecraft.server.level.ServerLevel
@@ -312,6 +313,49 @@ object TickScheduler {
     @Volatile
     private var currentLevelSeed = 0L
 
+    // ─── cmcInfo HUD stats (optional Carpet integration) ──────────────────
+    // Per-server-tick load accounting for the Carpet HUD logger "cmcInfo":
+    // total wall time of runGrouped phases, per-worker-thread tick time, and
+    // the maximum group count among the tick's phases. finishHudTick()
+    // publishes an immutable snapshot and resets the accumulators at
+    // END_SERVER_TICK; the HUD reads only the snapshot, so it never observes
+    // mid-tick state.
+    private val hudTotalNanos = AtomicLong()
+    private val hudWorkerNanos = ConcurrentHashMap<Thread, AtomicLong>()
+
+    @Volatile
+    private var hudGroups = 0
+
+    @Volatile
+    private var hudSnapshot = HudSnapshot.EMPTY
+
+    /** Latest completed server-tick HUD snapshot (see cmcInfo). */
+    @JvmStatic
+    fun hudSnapshot(): HudSnapshot = hudSnapshot
+
+    private fun recordHudPhase(startNanos: Long, groups: Int) {
+        hudTotalNanos.addAndGet(System.nanoTime() - startNanos)
+        if (groups > hudGroups) hudGroups = groups
+    }
+
+    private fun recordHudWorker(thread: Thread, nanos: Long) {
+        if (nanos <= 0L) return
+        hudWorkerNanos.computeIfAbsent(thread) { AtomicLong() }.addAndGet(nanos)
+    }
+
+    /** Snapshot and reset the per-tick HUD accumulators (END_SERVER_TICK). */
+    @JvmStatic
+    fun finishHudTick() {
+        val workers = hudWorkerNanos.entries
+            .sortedBy { it.key.id }
+            .map { it.value.get() }
+        hudSnapshot = HudSnapshot(hudTotalNanos.get(), workers, hudGroups)
+        hudTotalNanos.set(0L)
+        hudWorkerNanos.clear()
+        hudGroups = 0
+    }
+
+
     /**
      * Ticks since each level started ticking (the server ticks EVERY loaded
      * level EVERY server tick, so this must be tracked per level — a single
@@ -361,6 +405,7 @@ object TickScheduler {
     fun init(config: CoroutineConfig, file: File) {
         this.currentConfig = config
         this.configFile = file
+        ServerTickEvents.END_SERVER_TICK.register { _ -> finishHudTick() }
     }
 
     @JvmStatic
@@ -742,6 +787,7 @@ object TickScheduler {
     @JvmStatic
     fun <T> runGrouped(items: List<T>, keyOf: ToLongFunction<T>, tick: Consumer<T>) {
         if (items.isEmpty()) return
+        val hudPhaseStart = System.nanoTime()
         val count = groupCount
         // Group the items by their chunk key (grouping policy lives in
         // ChunkGrouper/NeighborEntityMerger, decoupled from the deal below),
@@ -814,6 +860,7 @@ object TickScheduler {
         if (groups.size <= 1) {
             // Nothing can run in parallel; keep plain single-thread order.
             for (group in groups) for (item in group) tick.accept(item)
+            recordHudPhase(hudPhaseStart, groups.size)
             return
         }
 
@@ -874,6 +921,8 @@ object TickScheduler {
         try {
             groups.forEachIndexed { groupIndex, group ->
                 scope.launch {
+                    val workerThread = Thread.currentThread()
+                    val workerStartNanos = System.nanoTime()
                     // This worker owns its phase context until its coroutine
                     // ends — including after a watchdog timeout, which keeps
                     // late workers on the deferred protocol all by itself.
@@ -923,6 +972,7 @@ object TickScheduler {
                             }
                         }
                     } finally {
+                        recordHudWorker(workerThread, System.nanoTime() - workerStartNanos)
                         workerPhaseSeed.set(null)
                         inGroupedTickLocal.set(false)
                         if (done.incrementAndGet() == total) {
@@ -1019,6 +1069,7 @@ object TickScheduler {
                 blockOverlay = null
                 drainDeferredMainThreadWork()
             }
+            recordHudPhase(hudPhaseStart, total)
         }
         failure.get()?.let { throw it }
         drainFailure.get()?.let { throw it }

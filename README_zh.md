@@ -12,6 +12,16 @@ CMC 也做缓存等其它优化。
 
 CMC 兼容 [Lithium](https://github.com/caffeinemc/lithium-fabric) 与 [C2ME](https://github.com/RelativityMC/C2ME-fabric)，建议 CMC 与其它模组都使用最新版本。
 
+CMC 还提供可选的 [Carpet Mod](https://github.com/gnembon/fabric-carpet) 集成：安装 Carpet 后会注册 HUD 日志器 `cmcInfo`（用 `/log cmcInfo` 订阅；未安装 Carpet 时该集成不会加载）：
+
+```
+CMC L: 10.0ms / W: 18 / G: 18
+1.0 / 2.0 / 3.0 / 4.0 / 5.0 / 6.0 / 7.0 / 8.0 / 9.0 / 10.0
+11.0 / 12.0 / 13.0 / 14.0 / 15.0 / 16.0 / 17.0 / 18.0
+```
+
+`L` 是上一个 tick 中 CMC 分组 tick 的总负载时间，`W` 是参与 tick 工作的 worker 线程数，`G` 是该 tick 各相位中非空组的最大数量。后续行列出每个 worker 的负载时间，单位毫秒（保留一位小数，每行 10 个）。`L` 大于 25ms 变黄、大于 35ms 变红、大于 50ms 变紫；worker 值大于 10ms 变黄、大于 20ms 变红、大于 25ms 变紫。
+
 ## 性能
 
 ### 实体 tick

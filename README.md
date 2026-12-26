@@ -12,6 +12,16 @@ CMC also builds caches and other detail optimizations.
 
 CMC is compatible with [Lithium](https://github.com/caffeinemc/lithium-fabric) and [C2ME](https://github.com/RelativityMC/C2ME-fabric); use the newest versions of CMC and the other mods.
 
+CMC also has an optional [Carpet Mod](https://github.com/gnembon/fabric-carpet) integration: when Carpet is installed, the HUD logger `cmcInfo` is registered (subscribe with `/log cmcInfo`; without Carpet the integration is simply not loaded):
+
+```
+CMC L: 10.0ms / W: 18 / G: 18
+1.0 / 2.0 / 3.0 / 4.0 / 5.0 / 6.0 / 7.0 / 8.0 / 9.0 / 10.0
+11.0 / 12.0 / 13.0 / 14.0 / 15.0 / 16.0 / 17.0 / 18.0
+```
+
+`L` is CMC's total grouped-tick load time for the last tick, `W` the number of worker threads that ran tick work, and `G` the largest number of non-empty groups among the tick's phases. The following lines list each worker's load time in milliseconds (one decimal, ten values per line). `L` turns yellow above 25ms, red above 35ms and purple above 50ms; a worker value turns yellow above 10ms, red above 20ms and purple above 25ms.
+
 ## Performance
 
 ### Entity ticking

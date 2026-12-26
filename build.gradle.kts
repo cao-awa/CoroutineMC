@@ -43,11 +43,8 @@ loom {
 
 
 repositories {
-    // Add repositories to retrieve artifacts from in here.
-    // You should only use this when depending on other mods because
-    // Loom adds the essential maven repositories to download Minecraft and libraries from automatically.
-    // See https://docs.gradle.org/current/userguide/declaring_repositories.html
-    // for more information about repositories.
+    // Carpet is optional at runtime; compile against its public logger/HUD API.
+    maven("https://api.modrinth.com/maven")
 }
 
 dependencies {
@@ -59,6 +56,16 @@ dependencies {
 
     // MixinExtras annotations (@WrapMethod); implementation ships with fabric-loader.
     compileOnly("io.github.llamalad7:mixinextras-common:0.5.5")
+    // Optional Carpet HUD bridge (runtime guarded by FabricLoader.isModLoaded).
+    // Prefer the local dev jar when present (offline-friendly); otherwise fetch
+    // the same version from Modrinth's maven.
+    val carpetVersion = project.property("carpet_version") as String
+    val carpetLocalJar = file("run/mods/fabric-carpet-$carpetVersion.jar")
+    if (carpetLocalJar.exists()) {
+        compileOnly(files(carpetLocalJar))
+    } else {
+        compileOnly("maven.modrinth:carpet:$carpetVersion")
+    }
 
     implementation("net.fabricmc.fabric-api:fabric-api:${project.property("fabric_version")}")
 }
