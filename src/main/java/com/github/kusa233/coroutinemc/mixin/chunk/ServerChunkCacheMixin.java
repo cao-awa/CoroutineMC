@@ -4,9 +4,13 @@ import com.github.kusa233.coroutinemc.tick.TickScheduler;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.Ticket;
+import net.minecraft.server.level.TicketType;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
+
+import java.util.concurrent.CompletableFuture;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Shadow;
@@ -75,5 +79,57 @@ public abstract class ServerChunkCacheMixin {
         synchronized (this) {
             original.call(pos);
         }
+    }
+
+    /**
+     * TicketStorage and DistanceManager use unsynchronized fastutil queues
+     * (LongLinkedOpenHashSet / LeveledPriorityQueue / ObjectArrayList).
+     * Concurrent worker portal transit (Entity.placePortalTicket) mutates
+     * them while the barrier pump runs runAllUpdates / purgeStaleTickets on
+     * the server thread, crashing with NoSuchElementException or null-ticket
+     * NPE. Route all worker-thread ticket mutations through the server thread.
+     */
+    @WrapMethod(method = "addTicket(Lnet/minecraft/server/level/Ticket;Lnet/minecraft/world/level/ChunkPos;)V")
+    private void coroutinemc$serverOwnedAddTicket(Ticket ticket, ChunkPos pos, Operation<Void> original) {
+        if (TickScheduler.isOnServerThread() || !TickScheduler.isInGroupedTick()) {
+            original.call(ticket, pos);
+            return;
+        }
+        TickScheduler.runOnServerThreadAndCall(() -> {
+            original.call(ticket, pos);
+            return null;
+        });
+    }
+
+    @WrapMethod(method = "addTicketWithRadius(Lnet/minecraft/server/level/TicketType;Lnet/minecraft/world/level/ChunkPos;I)V")
+    private void coroutinemc$serverOwnedAddTicketWithRadius(TicketType type, ChunkPos pos, int radius, Operation<Void> original) {
+        if (TickScheduler.isOnServerThread() || !TickScheduler.isInGroupedTick()) {
+            original.call(type, pos, radius);
+            return;
+        }
+        TickScheduler.runOnServerThreadAndCall(() -> {
+            original.call(type, pos, radius);
+            return null;
+        });
+    }
+
+    @WrapMethod(method = "removeTicketWithRadius(Lnet/minecraft/server/level/TicketType;Lnet/minecraft/world/level/ChunkPos;I)V")
+    private void coroutinemc$serverOwnedRemoveTicketWithRadius(TicketType type, ChunkPos pos, int radius, Operation<Void> original) {
+        if (TickScheduler.isOnServerThread() || !TickScheduler.isInGroupedTick()) {
+            original.call(type, pos, radius);
+            return;
+        }
+        TickScheduler.runOnServerThreadAndCall(() -> {
+            original.call(type, pos, radius);
+            return null;
+        });
+    }
+
+    @WrapMethod(method = "addTicketAndLoadWithRadius(Lnet/minecraft/server/level/TicketType;Lnet/minecraft/world/level/ChunkPos;I)Ljava/util/concurrent/CompletableFuture;")
+    private CompletableFuture<?> coroutinemc$serverOwnedAddTicketAndLoad(TicketType type, ChunkPos pos, int radius, Operation<CompletableFuture<?>> original) {
+        if (TickScheduler.isOnServerThread() || !TickScheduler.isInGroupedTick()) {
+            return original.call(type, pos, radius);
+        }
+        return TickScheduler.runOnServerThreadAndCall(() -> original.call(type, pos, radius));
     }
 }

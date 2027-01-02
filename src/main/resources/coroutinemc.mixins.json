@@ -23,6 +23,7 @@
     "level.CollectingNeighborUpdaterMixin",
     "level.LevelMixin",
     "level.LevelTicksMixin",
+    "level.NetherPortalBlockMixin",
     "level.PortalForcerMixin",
     "level.ServerExplosionMixin",
     "level.ServerLevelMixin",

@@ -17,6 +17,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.ConcurrentModificationException;
 import java.util.Map;
 import java.util.Set;
 
@@ -233,9 +234,14 @@ public abstract class LivingEntityMixin {
 
     @WrapOperation(method = "tickEffects()V", at = @At(value = "INVOKE", target = "Ljava/util/Map;get(Ljava/lang/Object;)Ljava/lang/Object;"))
     private Object coroutinemc$tickEffectsGet(Map<Holder<MobEffect>, MobEffectInstance> map, Object key, Operation<Object> original) {
+        Object value;
         synchronized (coroutinemc$effectsLock()) {
-            return original.call(map, key);
+            value = original.call(map, key);
         }
+        if (value == null) {
+            throw new ConcurrentModificationException();
+        }
+        return value;
     }
 
     @WrapOperation(method = "tickEffects()V", at = @At(value = "INVOKE", target = "Ljava/util/Map;values()Ljava/util/Collection;"))

@@ -6,6 +6,7 @@ import it.unimi.dsi.fastutil.longs.LongSet
 import net.minecraft.core.SectionPos
 import net.minecraft.util.AbortableIterationConsumer
 import net.minecraft.util.Continuation
+import net.minecraft.util.Mth
 import net.minecraft.world.entity.Entity
 import net.minecraft.world.level.ChunkPos
 import net.minecraft.world.level.LevelHeightAccessor
@@ -86,10 +87,10 @@ class EntityIndexSnapshot private constructor(
         // piles on every worker while the live index (server-thread query)
         // saw them fine — invisible everywhere the dev repros ran near
         // (0,0).
-        val minX = SectionPos.blockToSectionCoord(box.minX.toInt())
-        val maxX = SectionPos.blockToSectionCoord(box.maxX.toInt())
-        val minZ = SectionPos.blockToSectionCoord(box.minZ.toInt())
-        val maxZ = SectionPos.blockToSectionCoord(box.maxZ.toInt())
+        val minX = SectionPos.blockToSectionCoord(Mth.floor(box.minX))
+        val maxX = SectionPos.blockToSectionCoord(Mth.floor(box.maxX))
+        val minZ = SectionPos.blockToSectionCoord(Mth.floor(box.minZ))
+        val maxZ = SectionPos.blockToSectionCoord(Mth.floor(box.maxZ))
         for (cx in minX..maxX) {
             for (cz in minZ..maxZ) {
                 val column = columns.get(ChunkPos.pack(cx, cz)) ?: continue

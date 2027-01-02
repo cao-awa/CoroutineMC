@@ -172,7 +172,7 @@ public abstract class LevelMixin {
         // targets the block that was actually written.
         Level self = (Level) (Object) this;
         BlockPos immutablePos = pos.immutable();
-        TickScheduler.recordWorkerSetBlock(immutablePos, state);
+        TickScheduler.recordWorkerSetBlock(self, immutablePos, state);
         TickScheduler.deferMainThreadWork(() -> {
             // The replay must tell the truth too: a false here means vanilla
             // refused the write. Pass `self` explicitly because overlayLevel
@@ -192,8 +192,9 @@ public abstract class LevelMixin {
         // See coroutinemc$deferredSetBlock: the pos may be a REUSED
         // MutableBlockPos that the caller re-points before the phase-end
         // drain replays this — snapshot it.
+        Level self = (Level) (Object) this;
         BlockPos immutablePos = pos.immutable();
-        TickScheduler.recordWorkerRemoveBlock(immutablePos);
+        TickScheduler.recordWorkerRemoveBlock(self, immutablePos);
         TickScheduler.deferMainThreadWork(() -> original.call(immutablePos, includeFluids));
         return true;
     }
@@ -209,7 +210,7 @@ public abstract class LevelMixin {
         if (!TickScheduler.isInGroupedTick() || TickScheduler.isServerTickThread()) {
             return;
         }
-        BlockState overlay = TickScheduler.getWorkerOverlayBlockState(pos);
+        BlockState overlay = TickScheduler.getWorkerOverlayBlockState((Level) (Object) this, pos);
         if (overlay != null) {
             cir.setReturnValue(overlay);
         }
@@ -263,7 +264,7 @@ public abstract class LevelMixin {
         if (!TickScheduler.isInGroupedTick() || TickScheduler.isServerTickThread()) {
             return;
         }
-        FluidState overlay = TickScheduler.getWorkerOverlayFluidState(pos);
+        FluidState overlay = TickScheduler.getWorkerOverlayFluidState((Level) (Object) this, pos);
         if (overlay != null) {
             cir.setReturnValue(overlay);
         }
@@ -283,6 +284,22 @@ public abstract class LevelMixin {
         }
         // See coroutinemc$deferredSetBlock: snapshot against a reused
         // MutableBlockPos the caller re-points before the drain runs.
+        BlockPos immutablePos = pos.immutable();
+        TickScheduler.deferMainThreadWork(() -> original.call(immutablePos));
+    }
+
+    /**
+     * Removing a block entity mutates the chunk's fastutil blockEntities map,
+     * which is not thread-safe (concurrent ChunkMap.processUnloads saves call
+     * getBlockEntitiesPos and throw NPE when a worker removes e.g. a
+     * PistonMovingBlockEntity). Defer worker removals to the phase-end drain.
+     */
+    @WrapMethod(method = "removeBlockEntity(Lnet/minecraft/core/BlockPos;)V")
+    private void coroutinemc$deferredRemoveBlockEntity(BlockPos pos, Operation<Void> original) {
+        if (!TickScheduler.isInGroupedTick() || TickScheduler.isServerTickThread()) {
+            original.call(pos);
+            return;
+        }
         BlockPos immutablePos = pos.immutable();
         TickScheduler.deferMainThreadWork(() -> original.call(immutablePos));
     }

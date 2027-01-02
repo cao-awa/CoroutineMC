@@ -5,6 +5,7 @@ import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectInstance;
 
 import java.util.Collection;
+import java.util.ConcurrentModificationException;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -62,7 +63,13 @@ public final class EffectKeySnapshot implements Set<Holder<MobEffect>> {
                 }
                 last = index;
                 cursor = index + 1;
-                return keys.get(index);
+                Holder<MobEffect> key = keys.get(index);
+                synchronized (lock) {
+                    if (!target.containsKey(key)) {
+                        throw new ConcurrentModificationException();
+                    }
+                }
+                return key;
             }
 
             @Override

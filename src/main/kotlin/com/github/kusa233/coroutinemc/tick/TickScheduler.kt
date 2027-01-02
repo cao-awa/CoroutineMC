@@ -248,7 +248,8 @@ object TickScheduler {
     private var overlayLevel: ServerLevel? = null
 
     @JvmStatic
-    fun recordWorkerSetBlock(pos: BlockPos, state: BlockState) {
+    fun recordWorkerSetBlock(level: Level, pos: BlockPos, state: BlockState) {
+        if (level !== overlayLevel) return
         blockOverlay?.put(pos.asLong(), state)
     }
 
@@ -268,7 +269,8 @@ object TickScheduler {
     }
 
     @JvmStatic
-    fun recordWorkerRemoveBlock(pos: BlockPos) {
+    fun recordWorkerRemoveBlock(level: Level, pos: BlockPos) {
+        if (level !== overlayLevel) return
         blockOverlay?.put(pos.asLong(), BLOCK_REMOVED)
     }
 
@@ -277,9 +279,10 @@ object TickScheduler {
      * not written this phase (caller falls through to the chunk snapshot).
      */
     @JvmStatic
-    fun getWorkerOverlayBlockState(pos: BlockPos): BlockState? {
+    fun getWorkerOverlayBlockState(level: Level, pos: BlockPos): BlockState? {
         if (!inGroupedTick) return null
         if (currentServerLevel.get() != null) return null
+        if (level !== overlayLevel) return null
         val overlay = blockOverlay ?: return null
         val value = overlay[pos.asLong()] ?: return null
         if (value !== BLOCK_REMOVED) {
@@ -308,9 +311,10 @@ object TickScheduler {
      * here.
      */
     @JvmStatic
-    fun getWorkerOverlayFluidState(pos: BlockPos): FluidState? {
+    fun getWorkerOverlayFluidState(level: Level, pos: BlockPos): FluidState? {
         if (!inGroupedTick) return null
         if (currentServerLevel.get() != null) return null
+        if (level !== overlayLevel) return null
         val overlay = blockOverlay ?: return null
         val value = overlay[pos.asLong()] ?: return null
         if (value === BLOCK_REMOVED) return null // fluid preserved: vanilla answer
@@ -427,7 +431,9 @@ object TickScheduler {
         }
         val ticks = (levelTickCounts[level] ?: 0) + 1
         levelTickCounts[level] = ticks
-        if (ticks == LEVEL_SETTLE_TICKS && level !in announcedEngagement) {
+        if (ticks == LEVEL_SETTLE_TICKS && level !in announcedEngagement &&
+            currentConfig.enabled && currentConfig.type != CoroutineType.MAIN
+        ) {
             announcedEngagement.add(level)
             LOGGER.info("CoroutineMC parallel tick groups engaged for {}", level.dimension())
         }
